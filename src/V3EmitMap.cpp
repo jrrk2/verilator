@@ -804,6 +804,7 @@ public:
                 return r;
             }
             std::vector<Vec> parts;  // shifted partial products, w bits each
+            std::vector<int> shifts;  // and where each starts
             for (int i = 0; 24 * i < w; ++i) {
                 Vec ai;
                 for (int k = 0; k < 24; ++k) ai.push_back(24 * i + k < w ? a[24 * i + k] : 0);
@@ -833,17 +834,58 @@ public:
                     Vec part(w, 0);
                     for (int k = 0; k < 41 && sh + k < w; ++k) part[sh + k] = m_dsps[dk].p[k];
                     parts.push_back(part);
+                    shifts.push_back(sh);
                 }
             }
             if (parts.empty()) return constVec(0, w);
-            while (parts.size() > 1) {  // balanced adder tree
-                std::vector<Vec> next;
-                for (size_t k = 0; k + 1 < parts.size(); k += 2)
-                    next.push_back(add(parts[k], parts[k + 1]));
-                if (parts.size() % 2) next.push_back(parts.back());
-                parts.swap(next);
+            // Summing the partial products.  A product occupies 41 bits from
+            // its shift, so products 41 or more apart share no bit position
+            // and go side by side in one row at no cost: the 33 products of a
+            // 130-bit multiply are 6 rows.  The rows are then reduced three
+            // to two by full adders, which are LUTs with no carry between bit
+            // positions, until two are left for the one carry chain.  (A tree
+            // of carry chains, as before, had a full-width carry ripple at
+            // each of its six levels and was the slowest path of a one-cycle
+            // 64 x 64 multiply by a wide margin.)
+            std::vector<Vec> rows;
+            std::vector<int> rowEnd;
+            {
+                std::vector<size_t> order(parts.size());
+                for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](size_t x, size_t y) { return shifts[x] < shifts[y]; });
+                for (const size_t k : order) {
+                    size_t r = 0;
+                    while (r < rows.size() && rowEnd[r] > shifts[k]) ++r;
+                    if (r == rows.size()) {
+                        rows.push_back(Vec(w, 0));
+                        rowEnd.push_back(0);
+                    }
+                    for (int bit = shifts[k]; bit < shifts[k] + 41 && bit < w; ++bit)
+                        rows[r][bit] = parts[k][bit];
+                    rowEnd[r] = shifts[k] + 41;
+                }
             }
-            return parts[0];
+            while (rows.size() > 2) {
+                std::vector<Vec> next;
+                size_t k = 0;
+                for (; k + 2 < rows.size(); k += 3) {
+                    const Vec& x = rows[k];
+                    const Vec& y = rows[k + 1];
+                    const Vec& z = rows[k + 2];
+                    Vec sum(w, 0), carry(w, 0);
+                    for (int bit = 0; bit < w; ++bit) {
+                        const int xy = XOR(x[bit], y[bit]);
+                        sum[bit] = XOR(xy, z[bit]);
+                        if (bit + 1 < w) carry[bit + 1] = OR(AND(x[bit], y[bit]), AND(xy, z[bit]));
+                    }
+                    next.push_back(sum);
+                    next.push_back(carry);
+                }
+                for (; k < rows.size(); ++k) next.push_back(rows[k]);
+                rows.swap(next);
+            }
+            return rows.size() == 2 ? add(rows[0], rows[1]) : rows[0];
         }
     }
     Vec mulGates(const Vec& a, const Vec& b) {

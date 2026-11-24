@@ -482,7 +482,16 @@ struct V3MapTiming::Impl final {
             const Net& n = kv.second;
             if (!n.driver) continue;  // floating: its readers stay unconstrained
             const double d = netDelay(n.sinks.size());
-            for (const NodeId s : n.sinks) addEdge(EdgeType::INTERCONNECT, n.driver, s, d);
+            // From one CARRY4's CO[3] to the next one's CI is the dedicated
+            // connection up the column, not a routed net: no delay of its own
+            // (the placer puts the chain in one column; nextpnr times it as 0).
+            const std::string& dn = nodeName[size_t(n.driver)];
+            const bool fromCo3 = dn.size() >= 6 && dn.compare(dn.size() - 6, 6, "/CO[3]") == 0;
+            for (const NodeId s : n.sinks) {
+                const std::string& sn = nodeName[size_t(s)];
+                const bool carryIn = fromCo3 && sn.size() >= 3 && sn.compare(sn.size() - 3, 3, "/CI") == 0;
+                addEdge(EdgeType::INTERCONNECT, n.driver, s, carryIn ? 0.0 : d);
+            }
         }
     }
 
