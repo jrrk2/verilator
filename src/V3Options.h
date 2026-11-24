@@ -321,6 +321,7 @@ private:
     bool m_mapOnlyNoIobuf = false;  // main switch: --map-only-no-iobuf
     bool m_mapOnlyNoWideLut = false;  // main switch: --map-only-no-wide-lut
     bool m_mapOnlyKeepEquivRegs = false;  // main switch: --map-only-keep-equivalent-registers
+    bool m_mapOnlyKeepEnableMuxes = false;  // main switch: --map-only-keep-enable-muxes
     int m_mapOnlyTimingIterations = 1;  // main switch: --map-only-timing-iterations
     int m_mapOnlyMaxFanout = -1;  // main switch: --map-only-max-fanout (-1: 32 with timing, else none)
     int m_mapOnlyTimingPaths = 20;  // main switch: --map-only-timing-paths
@@ -798,6 +799,7 @@ public:
     bool mapOnlyNoIobuf() const { return m_mapOnlyNoIobuf; }
     bool mapOnlyNoWideLut() const { return m_mapOnlyNoWideLut; }
     bool mapOnlyKeepEquivRegs() const { return m_mapOnlyKeepEquivRegs; }
+    bool mapOnlyKeepEnableMuxes() const { return m_mapOnlyKeepEnableMuxes; }
     string mapOnlySdc() const { return m_mapOnlySdc; }
     string mapOnlyPins() const { return m_mapOnlyPins; }
     string mapOnlyTimingReport() const { return m_mapOnlyTimingReport; }

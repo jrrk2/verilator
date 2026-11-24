@@ -1113,6 +1113,12 @@ public:
             std::cerr << "%Info: map-prune: " << deadDsps
                       << " DSP48E1 partial products with a constant-0 operand removed, "
                       << idleChains << " carry chains adding 0 bypassed\n";
+        if (!v3Global.opt.mapOnlyKeepEnableMuxes()) {
+            const int enabled = extractEnables();
+            if (enabled && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-enables: " << enabled
+                          << " flip-flops hold through their clock enable instead of a LUT\n";
+        }
         {
             const int merged = v3Global.opt.mapOnlyKeepEquivRegs() ? 0 : mergeEquivRegs();
             int absorbed = absorbDspRegs();
@@ -2001,6 +2007,150 @@ private:
         for (Design::Reg& r : m_d.regs)
             if (!r.q.empty()) kept.push_back(std::move(r));
         m_d.regs = std::move(kept);
+    }
+    // Clock enables left in the next-state logic.  V3EmitStruct folds `if (en) q <= d;` onto the
+    // register's enable where the hold is the outermost choice of the assignment; a hold deeper
+    // in a tree of ifs and cases (`if (a) q <= x; else if (b) q <= y;`), under a reset in the
+    // logic, or a bit that only sets, clears or toggles arrives here as D = f(..., Q).  Each such
+    // bit costs a LUT input and often a LUT and a level; the flip-flop's CE pin is free.
+    //
+    // holdOf() walks the bit's D down through multiplexers, ANDs and ORs and returns the
+    // condition under which D is Q itself, and the value D takes otherwise (with the held arm
+    // gone).  The bit then has CE = en & !hold and that value on D.  An enable is taken only
+    // where at least kMinEnableBits flip-flops of the design end up sharing it: a slice has one
+    // CE for its eight flip-flops, so an enable of its own for every odd bit would cost more
+    // in placement than the LUT input it saves (Vivado: -control_set_opt_threshold).
+    struct Hold final {
+        int hold;  // literal: 1 where the value is the register bit itself
+        int d;  // the value where it is not
+    };
+    static constexpr int kMinEnableBits = 4;
+    Hold holdOf(int lit, int q, std::unordered_map<int, Hold>& memo, int depth, int& budget) {
+        lit = m_aig.resolve(lit);
+        if (lit == q) return {m_aig.T(), m_aig.F()};
+        const int v = lit >> 1;
+        if (!v || m_aig.isPlaceholder(v) || depth <= 0 || budget <= 0) return {m_aig.F(), lit};
+        const auto mit = memo.find(lit);
+        if (mit != memo.end()) return mit->second;
+        --budget;
+        Hold res{m_aig.F(), lit};
+        const int a = m_aig.resolve(m_aig.fanin(v).first);
+        const int b = m_aig.resolve(m_aig.fanin(v).second);
+        if (!(lit & 1)) {
+            // a & b: held where one side is held and the other is 1; 0 where the other is 0
+            const Hold ha = holdOf(a, q, memo, depth - 1, budget);
+            if (!m_aig.isFalse(ha.hold)) {
+                res = {m_aig.AND(b, ha.hold), m_aig.AND(b, ha.d)};
+            } else {
+                const Hold hb = holdOf(b, q, memo, depth - 1, budget);
+                if (!m_aig.isFalse(hb.hold)) res = {m_aig.AND(a, hb.hold), m_aig.AND(a, hb.d)};
+            }
+        } else {
+            // !(a & b).  A multiplexer is !(!(s & t) & !(!s & e)): both arms may hold
+            bool done = false;
+            const int va = a >> 1, vb = b >> 1;
+            if ((a & 1) && (b & 1) && va && vb && !m_aig.isPlaceholder(va)
+                && !m_aig.isPlaceholder(vb)) {
+                const int x[2] = {m_aig.resolve(m_aig.fanin(va).first),
+                                  m_aig.resolve(m_aig.fanin(va).second)};
+                const int y[2] = {m_aig.resolve(m_aig.fanin(vb).first),
+                                  m_aig.resolve(m_aig.fanin(vb).second)};
+                for (int i = 0; i < 2 && !done; ++i) {
+                    for (int j = 0; j < 2 && !done; ++j) {
+                        if (x[i] != (y[j] ^ 1)) continue;
+                        const int s = x[i], t = x[1 - i], e = y[1 - j];  // s ? t : e
+                        const Hold ht = holdOf(t, q, memo, depth - 1, budget);
+                        const Hold he = holdOf(e, q, memo, depth - 1, budget);
+                        if (m_aig.isFalse(ht.hold) && m_aig.isFalse(he.hold)) continue;
+                        res.hold = m_aig.MUX(s, he.hold, ht.hold);
+                        res.d = m_aig.isTrue(ht.hold)   ? he.d
+                                : m_aig.isTrue(he.hold) ? ht.d
+                                                        : m_aig.MUX(s, he.d, ht.d);
+                        done = true;
+                    }
+                }
+            }
+            if (!done) {
+                // !a | !b: held where one side is held and the other is 0; 1 where it is 1
+                const Hold ha = holdOf(a ^ 1, q, memo, depth - 1, budget);
+                if (!m_aig.isFalse(ha.hold)) {
+                    res = {m_aig.AND(b, ha.hold), m_aig.OR(b ^ 1, ha.d)};
+                } else {
+                    const Hold hb = holdOf(b ^ 1, q, memo, depth - 1, budget);
+                    if (!m_aig.isFalse(hb.hold)) res = {m_aig.AND(a, hb.hold), m_aig.OR(a ^ 1, hb.d)};
+                }
+            }
+        }
+        memo.emplace(lit, res);
+        return res;
+    }
+    // -> the number of flip-flops given an enable (or a wider one)
+    int extractEnables() {
+        struct Cand final {
+            size_t reg, bit;
+            int en, d;
+        };
+        std::vector<Cand> cands;
+        std::unordered_map<int, int> users;  // enable literal -> flip-flops that would have it
+        for (size_t ri = 0; ri < m_d.regs.size(); ++ri) {
+            const Design::Reg& r = m_d.regs[ri];
+            const int en0 = m_aig.resolve(r.en);
+            if (r.latch) continue;
+            for (size_t b = 0; b < r.q.size(); ++b) {
+                const int q = m_aig.resolve(r.q[b]);
+                int en = en0;
+                if (!(q & 1) && m_aig.isPlaceholder(q >> 1) && !m_aig.isFalse(en0)) {
+                    std::unordered_map<int, Hold> memo;
+                    int budget = 4000;
+                    const Hold h = holdOf(r.d[b], q, memo, 24, budget);
+                    if (!m_aig.isFalse(h.hold) && !m_aig.isTrue(h.hold)) {
+                        en = m_aig.AND(en0, h.hold ^ 1);
+                        if (!m_aig.isFalse(en)) cands.push_back({ri, b, en, h.d});
+                        else en = en0;
+                    }
+                }
+                ++users[en];
+            }
+        }
+        // A candidate turned down keeps its register's own enable
+        std::map<std::pair<size_t, int>, std::vector<const Cand*>> groups;  // (register, enable)
+        std::vector<std::vector<bool>> taken(m_d.regs.size());
+        int n = 0;
+        for (const Cand& c : cands) {
+            if (users[c.en] < kMinEnableBits) continue;
+            groups[{c.reg, c.en}].push_back(&c);
+        }
+        std::vector<Design::Reg> added;
+        for (const auto& kv : groups) {
+            Design::Reg& r = m_d.regs[kv.first.first];
+            if (taken[kv.first.first].empty()) taken[kv.first.first].assign(r.q.size(), false);
+            n += static_cast<int>(kv.second.size());
+            if (kv.second.size() == r.q.size()) {  // the whole register: no split
+                for (const Cand* const c : kv.second) r.d[c->bit] = c->d;
+                r.en = kv.first.second;
+                taken[kv.first.first].clear();
+                continue;
+            }
+            Design::Reg part = r;
+            std::vector<bool> keep(r.q.size(), false);
+            for (const Cand* const c : kv.second) {
+                part.d[c->bit] = c->d;
+                keep[c->bit] = true;
+                taken[kv.first.first][c->bit] = true;
+            }
+            part.en = kv.first.second;
+            keepRegBits(part, keep);
+            added.push_back(std::move(part));
+        }
+        for (size_t ri = 0; ri < taken.size(); ++ri) {
+            if (taken[ri].empty()) continue;
+            std::vector<bool> keep(taken[ri].size());
+            for (size_t b = 0; b < keep.size(); ++b) keep[b] = !taken[ri][b];
+            keepRegBits(m_d.regs[ri], keep);
+        }
+        for (Design::Reg& r : added) m_d.regs.push_back(std::move(r));
+        dropEmptyRegs();
+        return n;
     }
     // Flip-flops with the same D, clock enable, reset, clock, edge and reset /
     // power-up values hold the same value every cycle: keep the first and
