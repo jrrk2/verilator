@@ -264,7 +264,30 @@ public:
         // the stage next to the multiplier A2 / B2, the one before it A1 / B1
         int areg = 0, breg = 0;
         int cea1 = 1, cea2 = 1, rsta = 0, ceb1 = 1, ceb2 = 1, rstb = 0;
+        // --map-only-dsp-cascade.  A stage of a cascaded row (mulCascade):
+        // P = A * B + (PCIN >>> 17), PCIN the PCOUT of m_dsps[pcin] (OPMODE
+        // Z = 101); -1 for the first stage of a row and any other DSP
+        int pcin = -1;
+        // A 48-bit adder (Mapper::resolveMulSums), USE_MULT "NONE": P = A:B +
+        // C + carry.  a is the first operand's 30 high bits, b its 18 low
+        // bits, c the second operand.  The carry in is CARRYIN (a literal:
+        // the CARRYOUT[3] of a carry DSP, through the fabric) or CARRYCASCIN
+        // (the CARRYCASCOUT of m_dsps[cascIn]).  cout: CARRYOUT[3] when read.
+        bool adder = false;
+        Vec c;
+        int carryIn = 0;
+        int cascIn = -1;
+        int cout = -1;
     };
+    // The last addition of a cascaded multiply, x + y modulo 2^w, undecided
+    // until the registers are known (Mapper::resolveMulSums): DSP48E1 adders
+    // with the product register in P, or a carry chain.  o: placeholders.
+    struct MulSum final {
+        Vec x, y, o;
+    };
+    std::vector<MulSum> m_mulSums;
+    std::map<std::pair<Vec, Vec>, Vec> m_cascHash;  // operands -> product, of mulCascade
+    int m_cascRows = 0, m_cascDsps = 0;
     std::vector<Chain> m_chains;
     std::vector<Dsp> m_dsps;
     // Chains and DSPs are hashed on their operand literals, so one hard cell
@@ -360,8 +383,15 @@ public:
         };
         size_t k = 0;
         int dropped = 0;
+        // A stage of a cascaded row passes the row's sum on even when its own
+        // B slice is 0; with a 0 A slice the whole row (which shares it) is 0
+        std::vector<char> cascaded(m_dsps.size(), 0);
         for (size_t i = 0; i < m_dsps.size(); ++i) {
-            if (zero(m_dsps[i].a) || zero(m_dsps[i].b)) {
+            if (m_dsps[i].pcin >= 0) cascaded[i] = cascaded[m_dsps[i].pcin] = 1;
+        }
+        std::vector<int> newIdx(m_dsps.size(), -1);
+        for (size_t i = 0; i < m_dsps.size(); ++i) {
+            if (zero(m_dsps[i].a) || (!cascaded[i] && zero(m_dsps[i].b))) {
                 for (const int l : m_dsps[i].p) {
                     const int v = l >> 1;  // pinnedVar(): an unaliased placeholder
                     m_pinned.erase(v);
@@ -370,10 +400,14 @@ public:
                 ++dropped;
                 continue;
             }
+            newIdx[i] = k;
             if (k != i) m_dsps[k] = std::move(m_dsps[i]);
             ++k;
         }
         m_dsps.resize(k);
+        for (Dsp& d : m_dsps) {
+            if (d.pcin >= 0) d.pcin = newIdx[d.pcin];
+        }
         return dropped;
     }
     // lit with its cone re-built through AND(), which folds constants and
@@ -478,7 +512,7 @@ public:
         std::vector<size_t> chains;
         for (const int l : roots) vars.push_back(resolve(l) >> 1);
         for (const Dsp& d : m_dsps) {
-            for (const Vec* const pinp : {&d.a, &d.b}) {
+            for (const Vec* const pinp : {&d.a, &d.b, &d.c}) {
                 for (const int l : *pinp) vars.push_back(resolve(l) >> 1);
             }
         }
@@ -803,6 +837,7 @@ public:
                 for (int k = 0; k < w; ++k) r[k] = m_dsps[dk].p[std::min(k, 47)];
                 return r;
             }
+            if (v3Global.opt.mapOnlyDspCascade()) return mulCascade(a, b);
             std::vector<Vec> parts;  // shifted partial products, w bits each
             std::vector<int> shifts;  // and where each starts
             for (int i = 0; 24 * i < w; ++i) {
@@ -887,6 +922,126 @@ public:
             }
             return rows.size() == 2 ? add(rows[0], rows[1]) : rows[0];
         }
+    }
+    // --map-only-dsp-cascade: a multiply of more than one DSP48E1 as cascaded
+    // rows.  Each operand is cut below its sign extension into unsigned
+    // slices (24 bits of a, 17 of b, the port's top bit 0) and a signed top
+    // slice (up to 25 / 18 bits), so a 65 x 65 signed multiply is 3 x 4 DSPs
+    // however far the front end sign-extended its operands.  A row is one
+    // slice of a times all of b: stage j is A * B_j + (P_{j-1} >>> 17) with
+    // PCOUT -> PCIN down the column (OPMODE 1010101), the low 17 bits of
+    // each stage's P final bits of the row, the last stage's P its top,
+    // sign-extended.  No overflow: |A * B_j| <= 2^41 and the shifted
+    // |P_{j-1}| < 2^25, so |P_j| < 2^42 in a 48-bit signed P; the shift is
+    // arithmetic, so a negative row (a's top slice) divides exactly, the 17
+    // bits taken out being the non-negative remainder.  The product is
+    // taken modulo 2^w as before: stages whose shift is w or more are left
+    // out (carries only go up), and the signed value of an operand below its
+    // extension is the operand modulo 2^w.  The rows are reduced three to
+    // two by full adders as in mulHard(); the last sum is a MulSum.
+    Vec mulCascade(const Vec& a, const Vec& b) {
+        const int w = a.size();
+        const auto hit = m_cascHash.find({a, b});
+        if (hit != m_cascHash.end()) return hit->second;
+        struct Slice final {
+            Vec v;
+            int sh;
+        };
+        const auto slices = [](const Vec& x, int step) {
+            const int sx = signedWidth(x);
+            std::vector<Slice> r;
+            int pos = 0;
+            for (; sx - pos > step + 1; pos += step) {
+                Slice s;
+                s.sh = pos;
+                s.v.assign(x.begin() + pos, x.begin() + pos + step);
+                s.v.push_back(0);  // unsigned
+                r.push_back(s);
+            }
+            Slice s;
+            s.sh = pos;
+            for (int k = 0; k <= step; ++k) s.v.push_back(x[std::min(pos + k, sx - 1)]);
+            r.push_back(s);
+            return r;
+        };
+        const auto zero = [](const Vec& v) {
+            return std::all_of(v.begin(), v.end(), [](int l) { return l == 0; });
+        };
+        const std::vector<Slice> as = slices(a, 24), bs = slices(b, 17);
+        std::vector<Vec> rows;
+        for (const Slice& ai : as) {
+            if (ai.sh >= w || zero(ai.v)) continue;
+            // the stages that matter: from the first non-zero slice of b to
+            // the last one, below w
+            size_t j0 = 0, j1 = bs.size();
+            while (j0 < j1 && zero(bs[j0].v)) ++j0;
+            while (j1 > j0 && (zero(bs[j1 - 1].v) || ai.sh + bs[j1 - 1].sh >= w)) --j1;
+            if (j0 >= j1) continue;
+            // a row of non-negative slices is below 2^42 at every stage
+            bool nonneg = ai.v.back() == 0;
+            for (size_t j = j0; j < j1; ++j) nonneg = nonneg && bs[j].v.back() == 0;
+            Vec row(w, 0);
+            int prev = -1;
+            for (size_t j = j0; j < j1; ++j) {
+                Dsp d;
+                d.a = ai.v;
+                d.b = bs[j].v;
+                d.pcin = prev;
+                for (int k = 0; k < 48; ++k) d.p.push_back(pinnedVar());
+                m_dsps.push_back(d);
+                prev = m_dsps.size() - 1;
+                ++m_cascDsps;
+                const int sh = ai.sh + bs[j].sh;
+                if (j + 1 < j1) {
+                    for (int k = 0; k < 17 && sh + k < w; ++k) row[sh + k] = d.p[k];
+                } else {
+                    for (int bit = sh; bit < w; ++bit) {
+                        const int k = bit - sh;
+                        // |P| < 2^42: P[42] and up are all its sign, each
+                        // taking a share of the sign extension's load
+                        row[bit] = nonneg ? (k < 42 ? d.p[k] : 0) : d.p[k < 42 ? k : 42 + (k - 42) % 6];
+                    }
+                }
+            }
+            rows.push_back(row);
+            ++m_cascRows;
+        }
+        Vec r;
+        if (rows.empty()) {
+            r = constVec(0, w);
+        } else {
+            while (rows.size() > 2) {
+                std::vector<Vec> next;
+                size_t k = 0;
+                for (; k + 2 < rows.size(); k += 3) {
+                    const Vec& x = rows[k];
+                    const Vec& y = rows[k + 1];
+                    const Vec& z = rows[k + 2];
+                    Vec sum(w, 0), carry(w, 0);
+                    for (int bit = 0; bit < w; ++bit) {
+                        const int xy = XOR(x[bit], y[bit]);
+                        sum[bit] = XOR(xy, z[bit]);
+                        if (bit + 1 < w) carry[bit + 1] = OR(AND(x[bit], y[bit]), AND(xy, z[bit]));
+                    }
+                    next.push_back(sum);
+                    next.push_back(carry);
+                }
+                for (; k < rows.size(); ++k) next.push_back(rows[k]);
+                rows.swap(next);
+            }
+            if (rows.size() == 2) {
+                MulSum ms;
+                ms.x = rows[0];
+                ms.y = rows[1];
+                for (int k = 0; k < w; ++k) ms.o.push_back(pinnedVar());
+                m_mulSums.push_back(ms);
+                r = ms.o;
+            } else {
+                r = rows[0];
+            }
+        }
+        m_cascHash.emplace(std::make_pair(a, b), r);
+        return r;
     }
     Vec mulGates(const Vec& a, const Vec& b) {
         const int w = a.size();
@@ -1121,7 +1276,8 @@ public:
         }
         {
             const int merged = v3Global.opt.mapOnlyKeepEquivRegs() ? 0 : mergeEquivRegs();
-            int absorbed = absorbDspRegs();
+            int absorbed = resolveMulSums();
+            absorbed += absorbDspRegs();
             absorbed += absorbDspAccumulators();
             absorbed += absorbDspRegs();  // a second stage behind P: M and P
             const int inputs = absorbDspInputRegs();
@@ -2202,6 +2358,216 @@ private:
         }
         return merged;
     }
+    // --map-only-dsp-cascade: the last addition of a cascaded multiply.
+    //
+    // When every sum bit that is read is read only as the D of a flip-flop
+    // that could be a P register bit (the conditions of absorbDspRegs), the
+    // addition is done in DSP48E1s used as 48-bit adders (USE_MULT "NONE",
+    // OPMODE 0110011: X = A:B, Z = C), one per 48 bits, with those
+    // flip-flops as their P registers.  With PREG = 1 a DSP48E1 registers
+    // CARRYCASCOUT and CARRYOUT along with P (unisims DSP48E1.v:
+    // carrycascout_o_reg), so a registered segment cannot hand its carry to
+    // the segment above in the same cycle.  The carries therefore come from
+    // unregistered copies of every segment but the top one ("carry DSPs",
+    // the same operands, P unread) chained CARRYCASCOUT -> CARRYCASCIN
+    // (CARRYINSEL 010); the top segment ends that chain, and a middle
+    // segment takes the carry DSP below's CARRYOUT[3] on CARRYIN through the
+    // fabric.  n segments are 2n - 1 DSPs.
+    //
+    // Otherwise the sum is a carry chain: its bits go to LUTs or fabric
+    // flip-flops anywhere, and a CARRY4 chain beside them costs no DSP and
+    // no trip to the DSP column and back.
+    // Returns the flip-flop bits absorbed.
+    int m_mulSumDsp = 0, m_mulSumChain = 0;
+    int resolveMulSums() {
+        int absorbed = 0;
+        std::vector<AigB::MulSum> sums;
+        sums.swap(m_aig.m_mulSums);
+        for (size_t si = 0; si < sums.size(); ++si) {
+            const AigB::MulSum& ms = sums[si];
+            const size_t w = ms.o.size();
+            std::unordered_map<int, size_t> oOf;
+            for (size_t k = 0; k < w; ++k) oOf[ms.o[k] >> 1] = k;
+            // A candidate flip-flop's D is a sum bit, or a sum bit ANDed with
+            // a gate g: a synchronous reset written in the RTL is by now a
+            // gate in D (`if (rst) q <= 0; else if (en) q <= sum` is D = sum &
+            // !rst with the enable rst | en).  The flip-flop loads sum & g
+            // when enabled; the P register does the same with CEP its enable
+            // and RSTP = enable & !g.
+            struct Cand final {
+                size_t ri, b, k;
+                int g;
+            };
+            std::vector<Cand> cands;
+            std::set<std::pair<size_t, size_t>> isCand;
+            for (size_t ri = 0; ri < m_d.regs.size(); ++ri) {
+                const Design::Reg& r = m_d.regs[ri];
+                for (size_t b = 0; b < r.q.size(); ++b) {
+                    const int d = m_aig.resolve(r.d[b]);
+                    if (d & 1) continue;
+                    auto it = oOf.find(d >> 1);
+                    int g = 1;
+                    if (it == oOf.end() && (d >> 1) && !m_aig.isPlaceholder(d >> 1)) {
+                        const int f0 = m_aig.resolve(m_aig.fanin(d >> 1).first);
+                        const int f1 = m_aig.resolve(m_aig.fanin(d >> 1).second);
+                        if (!(f0 & 1) && oOf.count(f0 >> 1)) {
+                            it = oOf.find(f0 >> 1);
+                            g = f1;
+                        } else if (!(f1 & 1) && oOf.count(f1 >> 1)) {
+                            it = oOf.find(f1 >> 1);
+                            g = f0;
+                        }
+                    }
+                    if (it == oOf.end()) continue;
+                    cands.push_back({ri, b, it->second, g});
+                    isCand.insert({ri, b});
+                }
+            }
+            bool ok = !cands.empty();
+            if (ok) {  // a sum bit read by anything else: no P register
+                std::unordered_set<int> seen;
+                std::vector<int> stack;
+                auto sink = [&](int lit) { stack.push_back(m_aig.resolve(lit) >> 1); };
+                for (const auto& kv : m_d.outputs)
+                    for (const int l : kv.second) sink(l);
+                for (size_t ri = 0; ri < m_d.regs.size(); ++ri) {
+                    const Design::Reg& r = m_d.regs[ri];
+                    for (size_t b = 0; b < r.d.size(); ++b)
+                        if (!isCand.count({ri, b})) sink(r.d[b]);
+                    sink(r.en);
+                    sink(r.rst);
+                    sink(r.clk);
+                }
+                for (const Design::Cell& c : m_d.cells2)
+                    for (const auto& pin : c.ins)
+                        for (const int l : pin.second) sink(l);
+                for (const AigB::Chain& ch : m_aig.m_chains) {
+                    for (const int l : ch.s) sink(l);
+                    for (const int l : ch.di) sink(l);
+                    sink(ch.cyinit);
+                }
+                for (const AigB::Dsp& dd : m_aig.m_dsps) {
+                    for (const Vec* const pinp : {&dd.a, &dd.b, &dd.c})
+                        for (const int l : *pinp) sink(l);
+                    for (const int l : {dd.clk, dd.cep, dd.rstp, dd.cem, dd.rstm, dd.cea1, dd.cea2,
+                                        dd.rsta, dd.ceb1, dd.ceb2, dd.rstb, dd.carryIn})
+                        sink(l);
+                }
+                for (size_t sj = 0; sj < sums.size(); ++sj) {  // this sum, and those still to do
+                    if (sj < si) continue;
+                    for (const int l : sums[sj].x) sink(l);
+                    for (const int l : sums[sj].y) sink(l);
+                }
+                while (!stack.empty() && ok) {
+                    const int v = stack.back();
+                    stack.pop_back();
+                    if (!v || !seen.insert(v).second) continue;
+                    if (oOf.count(v)) ok = false;
+                    if (m_aig.isPlaceholder(v)) continue;
+                    stack.push_back(m_aig.resolve(m_aig.fanin(v).first) >> 1);
+                    stack.push_back(m_aig.resolve(m_aig.fanin(v).second) >> 1);
+                }
+            }
+            std::vector<int> qOfBit(w, -1);
+            if (ok) {
+                const Design::Reg& r0 = m_d.regs[cands[0].ri];
+                for (const Cand& cd : cands) {
+                    const Design::Reg& r = m_d.regs[cd.ri];
+                    const size_t bn = r.bitNo.empty() ? cd.b : static_cast<size_t>(r.bitNo[cd.b]);
+                    const int qv = r.q[cd.b] >> 1;
+                    ok = ok && !r.latch && !r.negedge && !(r.async && m_aig.resolve(r.rst) != 0)
+                         && !bitOf(r.resetVal, bn) && !bitOf(r.initVal, bn)
+                         && m_aig.resolve(r.clk) == m_aig.resolve(r0.clk)
+                         && m_aig.resolve(r.en) == m_aig.resolve(r0.en)
+                         && m_aig.resolve(r.rst) == m_aig.resolve(r0.rst) && !(r.q[cd.b] & 1)
+                         && m_aig.isPlaceholder(qv) && !m_aig.hasAlias(qv) && cd.g == cands[0].g
+                         && qOfBit[cd.k] < 0;  // one flip-flop per sum bit
+                    qOfBit[cd.k] = r.q[cd.b];
+                }
+            }
+            if (!ok) {
+                const Vec r = m_aig.add(ms.x, ms.y);
+                for (size_t k = 0; k < w; ++k) m_aig.aliasTo(ms.o[k], r[k]);
+                ++m_mulSumChain;
+                continue;
+            }
+            ++m_mulSumDsp;
+            const int clk = m_d.regs[cands[0].ri].clk;
+            const int en = m_d.regs[cands[0].ri].en;
+            const int gate = cands[0].g;
+            const int rst = gate == 1 ? m_d.regs[cands[0].ri].rst
+                                      : m_aig.OR(m_aig.resolve(m_d.regs[cands[0].ri].rst),
+                                                 m_aig.AND(m_aig.resolve(en), gate ^ 1));
+            const size_t nseg = (w + 47) / 48;
+            int below = -1;  // the carry DSP of the segment below
+            for (size_t sg = 0; sg < nseg; ++sg) {
+                AigB::Dsp d;
+                d.adder = true;
+                Vec x(48, 0);
+                d.c.assign(48, 0);
+                for (size_t k = 0; k < 48 && sg * 48 + k < w; ++k) {
+                    x[k] = ms.x[sg * 48 + k];
+                    d.c[k] = ms.y[sg * 48 + k];
+                }
+                d.b.assign(x.begin(), x.begin() + 18);
+                d.a.assign(x.begin() + 18, x.end());
+                const bool top = sg + 1 == nseg;
+                AigB::Dsp sum = d;
+                sum.preg = true;
+                sum.clk = clk;
+                sum.cep = en;
+                sum.rstp = rst;
+                for (size_t k = 0; k < 48; ++k) {
+                    const size_t bit = sg * 48 + k;
+                    if (bit < w && qOfBit[bit] >= 0) {
+                        sum.p.push_back(qOfBit[bit]);  // P drives the flip-flop's Q net
+                        m_aig.m_pinned.insert(qOfBit[bit] >> 1);
+                        ++sum.pw;
+                        ++absorbed;
+                    } else {
+                        sum.p.push_back(m_aig.pinnedVar());
+                    }
+                }
+                if (below >= 0) {
+                    if (top) {
+                        sum.cascIn = below;
+                    } else {
+                        AigB::Dsp& cb = m_aig.m_dsps[below];
+                        if (cb.cout < 0) cb.cout = m_aig.pinnedVar();
+                        sum.carryIn = cb.cout;
+                    }
+                }
+                m_aig.m_dsps.push_back(sum);
+                if (!top) {
+                    AigB::Dsp cy = d;
+                    for (size_t k = 0; k < 48; ++k) cy.p.push_back(m_aig.pinnedVar());
+                    cy.cascIn = below;
+                    m_aig.m_dsps.push_back(cy);
+                    below = m_aig.m_dsps.size() - 1;
+                }
+            }
+            for (size_t k = 0; k < w; ++k) m_aig.aliasTo(ms.o[k], 0);  // read by no one now
+            std::map<size_t, std::vector<bool>> drop;
+            for (const Cand& cd : cands) {
+                auto& dv = drop[cd.ri];
+                if (dv.empty()) dv.assign(m_d.regs[cd.ri].q.size(), false);
+                dv[cd.b] = true;
+            }
+            for (auto& kv : drop) {
+                std::vector<bool> keep(kv.second.size());
+                for (size_t b = 0; b < keep.size(); ++b) keep[b] = !kv.second[b];
+                keepRegBits(m_d.regs[kv.first], keep);
+            }
+            dropEmptyRegs();
+        }
+        if ((m_aig.m_cascRows || m_mulSumDsp || m_mulSumChain) && v3Global.opt.structOnlyReport())
+            std::cerr << "%Info: map-dsp-cascade: " << m_aig.m_cascDsps << " DSP48E1 in "
+                      << m_aig.m_cascRows << " cascaded rows; " << m_mulSumDsp
+                      << " final sums in DSP48E1 adders with " << absorbed
+                      << " flip-flops as their P registers, " << m_mulSumChain
+                      << " in carry chains\n";
+        return absorbed;
+    }
     // A product register: flip-flops whose D is a DSP48E1 product bit go into
     // that DSP's P register (PREG = 1) when every product bit read anywhere is
     // read only by such a flip-flop, all of them on one clock edge with one
@@ -2255,9 +2621,13 @@ private:
             for (const int l : ch.di) sink(l);
             sink(ch.cyinit);
         }
+        std::vector<char> feedsPcin(m_aig.m_dsps.size(), 0);  // its PCOUT is read: no P register
         for (const AigB::Dsp& dd : m_aig.m_dsps) {
             for (const int l : dd.a) sink(l);
             for (const int l : dd.b) sink(l);
+            for (const int l : dd.c) sink(l);
+            sink(dd.carryIn);
+            if (dd.pcin >= 0) feedsPcin[dd.pcin] = 1;
         }
         while (!stack.empty()) {
             const int v = stack.back();
@@ -2276,6 +2646,10 @@ private:
         for (const auto& kv : byDsp) {
             AigB::Dsp& dsp = m_aig.m_dsps[kv.first];
             bool ok = !dsp.mreg;  // M and P taken: no third stage in the DSP
+            // An adder has its P register from the start and no M; a cascade
+            // stage read through PCOUT would hand the next stage last cycle's
+            // sum; the last stage takes P, but M would delay only its product
+            ok = ok && !dsp.adder && !feedsPcin[kv.first] && !(dsp.preg && dsp.pcin >= 0);
             std::set<size_t> ks;
             const Design::Reg& r0 = m_d.regs[cands[kv.second[0]].ri];
             if (dsp.preg || dsp.areg || dsp.breg)
@@ -2344,6 +2718,7 @@ private:
         for (size_t di = 0; di < m_aig.m_dsps.size(); ++di) {
             AigB::Dsp& dsp = m_aig.m_dsps[di];
             if (!dsp.preg || dsp.mreg || dsp.acc || dsp.pw == 0 || dsp.pw > 48) continue;
+            if (dsp.adder || dsp.pcin >= 0) continue;
             const int pw = dsp.pw;
             std::unordered_map<int, size_t> pOf;  // product register Q var -> bit
             for (int k = 0; k < pw; ++k) pOf[dsp.p[k] >> 1] = k;
@@ -2435,6 +2810,8 @@ private:
                 for (const AigB::Dsp& dd : m_aig.m_dsps) {
                     for (const int l : dd.a) sink(l);
                     for (const int l : dd.b) sink(l);
+                    for (const int l : dd.c) sink(l);
+                    sink(dd.carryIn);
                     for (const int l : {dd.clk, dd.cep, dd.rstp, dd.cem, dd.rstm, dd.cea1, dd.cea2,
                                         dd.rsta, dd.ceb1, dd.ceb2, dd.rstb})
                         sink(l);
@@ -2544,8 +2921,9 @@ private:
                     }
                 }
                 for (const int l : {d.clk, d.cep, d.rstp, d.cem, d.rstm, d.cea1, d.cea2, d.rsta,
-                                    d.ceb1, d.ceb2, d.rstb})
+                                    d.ceb1, d.ceb2, d.rstb, d.carryIn})
                     sink(l);
+                for (const int l : d.c) sink(l);
             }
             while (!stack.empty()) {
                 const int v = stack.back();
@@ -2556,8 +2934,14 @@ private:
                 stack.push_back(m_aig.resolve(m_aig.fanin(v).second) >> 1);
             }
             std::map<size_t, std::vector<bool>> drop;  // reg -> bits taken out
+            std::vector<char> inCascade(m_aig.m_dsps.size(), 0);
+            for (size_t di = 0; di < m_aig.m_dsps.size(); ++di) {
+                const AigB::Dsp& d = m_aig.m_dsps[di];
+                if (d.pcin >= 0) inCascade[di] = inCascade[d.pcin] = 1;
+            }
             for (size_t di = 0; di < m_aig.m_dsps.size(); ++di) {
                 AigB::Dsp& d = m_aig.m_dsps[di];
+                if (d.adder || inCascade[di]) continue;  // adders and cascaded rows keep A / B direct
                 for (int op = 0; op < 2; ++op) {
                     int& nreg = op ? d.breg : d.areg;
                     if (nreg != stage) continue;
@@ -2693,6 +3077,8 @@ private:
             for (const int l : d.a) addPO(l);
             dp.b = m_po.size();
             for (const int l : d.b) addPO(l);
+            dp.c = m_po.size();
+            for (const int l : d.c) addPO(l);
             if (d.preg) {
                 dp.cep = addPO(d.cep);
                 dp.rstp = addPO(d.rstp);
@@ -2718,7 +3104,7 @@ private:
         int s, di, cyinit;
     };
     struct DspPo final {
-        int a, b, cep = -1, rstp = -1, cem = -1, rstm = -1, cea1 = -1, cea2 = -1, rsta = -1,
+        int a, b, c, cep = -1, rstp = -1, cem = -1, rstm = -1, cea1 = -1, cea2 = -1, rsta = -1,
                   ceb1 = -1, ceb2 = -1, rstb = -1;
     };
     std::vector<ChainPo> m_chainPo;
@@ -3837,10 +4223,37 @@ private:
                 std::vector<std::string> leaf(leaves);
                 for (int q = 0; q < leaves; ++q) {
                     leaf[q] = newNet();
-                    cell("LUT6",
+                    // A leaf reads only the inputs its 64 bits depend on.  A
+                    // third of the leaves depend on fewer than six, and one
+                    // in seven on none (the cover is zero or one for that
+                    // select value): wiring all six to each gave the router
+                    // 5% more LUT pins than the design has, and the timing
+                    // analysis paths that do not exist.  A constant leaf
+                    // keeps one pin, since a MUXF7 takes its data from LUTs.
+                    const std::string bits = init.substr(init.size() - (q + 1) * 64, 64);
+                    const auto bit = [&](int a) { return bits[63 - a]; };
+                    std::vector<int> live;
+                    for (int i = 0; i < 6; ++i) {
+                        bool reads = false;
+                        for (int a = 0; a < 64 && !reads; ++a)
+                            reads = !((a >> i) & 1) && bit(a) != bit(a | (1 << i));
+                        if (reads) live.push_back(i);
+                    }
+                    if (live.empty()) live.push_back(0);
+                    const int n = live.size();
+                    std::string leafInit(1 << n, '0');
+                    std::vector<std::pair<std::string, std::string>> leafIns;
+                    for (int a = 0; a < (1 << n); ++a) {
+                        int full = 0;
+                        for (int jx = 0; jx < n; ++jx)
+                            if ((a >> jx) & 1) full |= 1 << live[jx];
+                        leafInit[(1 << n) - 1 - a] = bit(full);
+                    }
+                    for (int jx = 0; jx < n; ++jx)
+                        leafIns.emplace_back("I" + std::to_string(jx), ins[live[jx]].second);
+                    cell("LUT" + std::to_string(n),
                          "lut_" + tag + "_" + std::to_string(q) + "_" + std::to_string(m_ncells),
-                         {{"INIT", "\"" + init.substr(init.size() - (q + 1) * 64, 64) + "\""}},
-                         ins, {{"O", "[" + leaf[q] + "]"}});
+                         {{"INIT", "\"" + leafInit + "\""}}, leafIns, {{"O", "[" + leaf[q] + "]"}});
                 }
                 const std::string s6 = "[" + netOf(l.ins[6]) + "]";
                 std::vector<std::string> f7(leaves / 2);
@@ -3897,13 +4310,29 @@ private:
             }
         }
         // 2c. DSP48E1: combinational multiply, P = A * B (OPMODE X = Y = M, Z = 0)
+        // The cascades (--map-only-dsp-cascade): a PCOUT or CARRYCASCOUT that
+        // is read drives the one DSP above it and nothing else, as nextpnr's
+        // packer needs to put the two in one column
+        std::vector<std::vector<std::string>> pcoutNets(m_aig.m_dsps.size());
+        std::vector<std::string> cascNets(m_aig.m_dsps.size());
+        for (const AigB::Dsp& d : m_aig.m_dsps) {
+            if (d.pcin >= 0) {
+                if (!pcoutNets[d.pcin].empty()) v3fatal("internal: a PCOUT with two readers");
+                for (int k = 0; k < 48; ++k) pcoutNets[d.pcin].push_back(newNet());
+            }
+            if (d.cascIn >= 0) {
+                if (!cascNets[d.cascIn].empty()) v3fatal("internal: a CARRYCASCOUT with two readers");
+                cascNets[d.cascIn] = newNet();
+            }
+        }
         for (size_t di = 0; di < m_aig.m_dsps.size(); ++di) {
             const AigB::Dsp& d = m_aig.m_dsps[di];
             const DspPo& dp = m_dspPo[di];
             auto zeros = [](size_t n) { return std::vector<std::string>(n, "\"0\""); };
-            std::vector<std::string> a = zeros(30), b = zeros(18), p, fresh;
+            std::vector<std::string> a = zeros(30), b = zeros(18), c = zeros(48), p, fresh;
             for (size_t k = 0; k < d.a.size(); ++k) a[k] = m_poNet[dp.a + k];
             for (size_t k = 0; k < d.b.size(); ++k) b[k] = m_poNet[dp.b + k];
+            for (size_t k = 0; k < d.c.size(); ++k) c[k] = m_poNet[dp.c + k];
             for (const int l : d.p) p.push_back(netOfLit(l));
             auto freshN = [&](size_t n) {
                 std::vector<std::string> v;
@@ -3915,7 +4344,7 @@ private:
                 = {{"A_INPUT", "\"DIRECT\""},
                    {"B_INPUT", "\"DIRECT\""},
                    {"USE_DPORT", "\"FALSE\""},
-                   {"USE_MULT", "\"MULTIPLY\""},
+                   {"USE_MULT", d.adder ? "\"NONE\"" : "\"MULTIPLY\""},
                    {"USE_SIMD", "\"ONE48\""}};
             for (const char* r :
                  {"ACASCREG", "ADREG", "ALUMODEREG", "AREG", "BCASCREG", "BREG", "CARRYINREG",
@@ -3932,19 +4361,29 @@ private:
             std::vector<std::pair<std::string, std::string>> ins
                 = {{"A", bitsJson(a)},
                    {"B", bitsJson(b)},
-                   {"C", bitsJson(zeros(48))},
+                   {"C", bitsJson(c)},
                    {"D", bitsJson(zeros(25))},
                    {"ACIN", bitsJson(zeros(30))},
                    {"BCIN", bitsJson(zeros(18))},
-                   {"PCIN", bitsJson(zeros(48))},
+                   {"PCIN", bitsJson(d.pcin >= 0 ? pcoutNets[d.pcin] : zeros(48))},
                    {"ALUMODE", bitsJson(zeros(4))},
                    {"INMODE", bitsJson(zeros(5))},
-                   {"CARRYINSEL", bitsJson(zeros(3))},
-                   {"OPMODE", bitsJson({"\"1\"", "\"0\"", "\"1\"", "\"0\"", "\"0\"",
-                                        d.acc ? "\"1\"" : "\"0\"",
-                                        "\"0\""})},  // X = Y = M, Z = P when accumulating
-                   {"CARRYIN", z},
-                   {"CARRYCASCIN", z},
+                   // the carry in: CARRYIN (000), or CARRYCASCIN (010)
+                   {"CARRYINSEL", bitsJson({"\"0\"", d.cascIn >= 0 ? "\"1\"" : "\"0\"", "\"0\""})},
+                   // OPMODE, bit 0 first.  X = Y = M (0101), Z = 0, or P when
+                   // accumulating (010), or PCIN >>> 17 in a cascaded row
+                   // (101); an adder is X = A:B (11), Y = 0, Z = C (011)
+                   {"OPMODE",
+                    bitsJson(d.adder ? std::vector<std::string>{"\"1\"", "\"1\"", "\"0\"", "\"0\"",
+                                                                "\"1\"", "\"1\"", "\"0\""}
+                             : d.pcin >= 0
+                                 ? std::vector<std::string>{"\"1\"", "\"0\"", "\"1\"", "\"0\"",
+                                                            "\"1\"", "\"0\"", "\"1\""}
+                                 : std::vector<std::string>{"\"1\"", "\"0\"", "\"1\"", "\"0\"",
+                                                            "\"0\"", d.acc ? "\"1\"" : "\"0\"",
+                                                            "\"0\""})},
+                   {"CARRYIN", "[" + netOfLit(d.carryIn) + "]"},
+                   {"CARRYCASCIN", d.cascIn >= 0 ? "[" + cascNets[d.cascIn] + "]" : z},
                    {"MULTSIGNIN", z},
                    {"CLK", clocked ? "[" + netOfLit(d.clk) + "]" : z}};
             auto po = [&](int idx) { return idx < 0 ? z : "[" + m_poNet[idx] + "]"; };
@@ -3966,13 +4405,18 @@ private:
                                      : cn == "RSTB" ? po(dp.rstb)
                                                     : z);
             }
+            auto carryOut = [&]() {
+                std::vector<std::string> v = freshN(4);
+                if (d.cout >= 0) v[3] = netOfLit(d.cout);
+                return v;
+            };
             std::vector<std::pair<std::string, std::string>> outs
                 = {{"P", bitsJson(p)},
                    {"ACOUT", bitsJson(freshN(30))},
                    {"BCOUT", bitsJson(freshN(18))},
-                   {"PCOUT", bitsJson(freshN(48))},
-                   {"CARRYCASCOUT", "[" + newNet() + "]"},
-                   {"CARRYOUT", bitsJson(freshN(4))},
+                   {"PCOUT", bitsJson(pcoutNets[di].empty() ? freshN(48) : pcoutNets[di])},
+                   {"CARRYCASCOUT", "[" + (cascNets[di].empty() ? newNet() : cascNets[di]) + "]"},
+                   {"CARRYOUT", bitsJson(carryOut())},
                    {"MULTSIGNOUT", "[" + newNet() + "]"},
                    {"OVERFLOW", "[" + newNet() + "]"},
                    {"UNDERFLOW", "[" + newNet() + "]"},

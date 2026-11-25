@@ -1531,6 +1531,19 @@ Summary:
    UG473), halving the output mux, instead of as independent blocks whose
    outputs are multiplexed.  Off by default.
 
+.. option:: --map-only-dsp-cascade
+
+   With :vlopt:`--map-only-output`, a multiply that needs more than one
+   DSP48E1 is built as cascaded rows: each 24-bit slice of one operand
+   times the 17-bit slices of the other, chained through PCOUT/PCIN with
+   the 17-bit shift, the top slices signed.  The rows are reduced to two by
+   LUT full adders.  When the product goes only to flip-flops that can be a
+   P register, the last addition is done in DSP48E1 adders with those
+   flip-flops as their P registers (and unregistered copies of the lower
+   48-bit segments supplying the carries, as a DSP48E1 registers its carry
+   outputs along with P); otherwise it is a carry chain.  Off by default:
+   independent partial products, LUT full adders and one carry chain.
+
 .. option:: --map-only-edif <filename>
 
    Emit the mapped netlist of :vlopt:`--map-only-output` (which it implies)

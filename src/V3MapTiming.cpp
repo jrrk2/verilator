@@ -72,15 +72,24 @@ constexpr double kBramRegClkQ = 0.55;  // with it
 constexpr double kBramAddrSetup = 0.42;
 constexpr double kBramDataSetup = 0.30;
 constexpr double kBramCtlSetup = 0.50;
-constexpr double kDspComb = 3.4;  // A/B -> P, no registers
-constexpr double kDspCComb = 1.5;  // C / OPMODE -> P
-constexpr double kDspClkQ = 0.5;  // P register
+// DSP48E1, slow corner, -2.  A -> P and B -> P through the multiplier are
+// read off Vivado's report of a routed design; every other figure is an
+// ESTIMATE of data-sheet size, not a measurement.
+constexpr double kDspAComb = 2.83;  // A -> P through the multiplier, no registers (Vivado)
+constexpr double kDspBComb = 2.61;  // B -> P (Vivado)
+constexpr double kDspCComb = 1.35;  // C -> P (estimate)
+constexpr double kDspCtlComb = 1.5;  // OPMODE / ALUMODE / ... -> P (estimate)
+constexpr double kDspAbAddComb = 1.52;  // A:B -> P as an adder operand, USE_MULT "NONE" (estimate)
+constexpr double kDspPcinComb = 1.19;  // PCIN -> P (estimate)
+constexpr double kDspCarryCascComb = 0.5;  // CARRYCASCIN -> P / CARRYCASCOUT / CARRYOUT (estimate)
+constexpr double kDspCarryInComb = 0.6;  // CARRYIN -> P / carry outputs (estimate)
+constexpr double kDspPcoutExtra = 0.15;  // PCOUT is this much behind P (estimate)
+constexpr double kDspPregSetup = 0.3;  // setup at P, on top of the arc to P (estimate)
+constexpr double kDspClkQ = 0.45;  // P register (estimate)
 constexpr double kDspMregClkQ = 1.6;  // M register through the post-adder
 constexpr double kDspAregClkQ = 3.0;  // A/B register through multiplier and adder
 constexpr double kDspInRegSetup = 0.5;  // A/B into their registers
 constexpr double kDspInSetupToM = 1.9;  // A/B through the multiplier into M
-constexpr double kDspInSetupToP = 3.0;  // A/B through multiplier and adder into P
-constexpr double kDspCSetup = 1.2;
 constexpr double kDspCtlSetup = 0.5;
 constexpr double kLutramComb = 0.45;  // asynchronous read
 constexpr double kLutramSetup = 0.35;
@@ -117,6 +126,17 @@ int paramInt(const V3MapTiming::Cell& c, const char* name, int dflt) {
         return std::atoi(v.c_str());
     }
     return dflt;
+}
+
+// A string parameter without its JSON quotes, "" when absent
+std::string paramStr(const V3MapTiming::Cell& c, const char* name) {
+    for (const auto& p : c.params) {
+        if (p.first != name) continue;
+        std::string v = p.second;
+        if (v.size() >= 2 && v[0] == '"') v = v.substr(1, v.size() - 2);
+        return v;
+    }
+    return "";
 }
 
 // A real-valued parameter (MMCM multipliers), from a JSON string or number
@@ -200,7 +220,17 @@ PinClass classify(const V3MapTiming::Cell& c, const std::string& p, bool out) {
         const int mreg = paramInt(c, "MREG", 0), preg = paramInt(c, "PREG", 0);
         const bool clocked = areg || breg || mreg || preg;
         if (p == "CLK") return pin(clocked ? Kind::Clk : Kind::Ignore);
+        const bool mult = paramStr(c, "USE_MULT") != "NONE";
         if (out) {
+            // With PREG = 1 the carry outputs are registered along with P
+            // (unisims DSP48E1.v: carrycascout_o_reg, carryout_o_reg)
+            const bool carry = p == "CARRYCASCOUT" || p == "CARRYOUT";
+            if (p == "PCOUT")
+                return preg ? pin(Kind::SeqOut, "CLK", kDspClkQ + kDspPcoutExtra)
+                       : (mreg || areg || breg) ? pin(Kind::Ignore) : pin(Kind::CombOut);
+            if (carry)
+                return mult ? pin(Kind::Ignore)
+                       : preg ? pin(Kind::SeqOut, "CLK", kDspClkQ) : pin(Kind::CombOut);
             if (p != "P") return pin(Kind::Ignore);
             if (preg) return pin(Kind::SeqOut, "CLK", kDspClkQ);
             if (mreg) return pin(Kind::SeqOut, "CLK", kDspMregClkQ);
@@ -210,10 +240,24 @@ PinClass classify(const V3MapTiming::Cell& c, const std::string& p, bool out) {
         if (p == "A" || p == "B") {
             if (p == "A" ? areg : breg) return pin(Kind::SeqIn, "CLK", kDspInRegSetup);
             if (mreg) return pin(Kind::SeqIn, "CLK", kDspInSetupToM);
-            if (preg) return pin(Kind::SeqIn, "CLK", kDspInSetupToP);
+            if (preg)
+                return pin(Kind::SeqIn, "CLK",
+                           (!mult ? kDspAbAddComb : p == "A" ? kDspAComb : kDspBComb)
+                               + kDspPregSetup);
             return pin(Kind::CombIn);
         }
-        if (p == "C") return preg ? pin(Kind::SeqIn, "CLK", kDspCSetup) : pin(Kind::CombIn);
+        if (p == "C")
+            return preg ? pin(Kind::SeqIn, "CLK", kDspCComb + kDspPregSetup) : pin(Kind::CombIn);
+        if (p == "PCIN")
+            return preg ? pin(Kind::SeqIn, "CLK", kDspPcinComb + kDspPregSetup)
+                        : pin(Kind::CombIn);
+        if (p == "CARRYCASCIN")
+            return preg ? pin(Kind::SeqIn, "CLK", kDspCarryCascComb + kDspPregSetup)
+                        : pin(Kind::CombIn);
+        if (p == "CARRYIN")
+            return preg   ? pin(Kind::SeqIn, "CLK", kDspCarryInComb + kDspPregSetup)
+                   : mreg ? pin(Kind::SeqIn, "CLK", kDspCtlSetup)
+                          : pin(Kind::CombIn);
         if (startsWith(p, "CE") || startsWith(p, "RST"))
             return pin(clocked ? Kind::SeqIn : Kind::Ignore, "CLK", kDspCtlSetup);
         if (p == "OPMODE" || p == "ALUMODE" || p == "INMODE" || p == "CARRYINSEL"
@@ -266,8 +310,16 @@ double combDelay(const V3MapTiming::Cell& c, const std::string& in, int ib, cons
         return kNaN;
     }
     if (t == "DSP48E1") {
-        if (out != "P") return kNaN;
-        return (in == "A" || in == "B") ? kDspComb : kDspCComb;
+        // to P; PCOUT a little later; the carry outputs of an adder as P
+        const bool mult = paramStr(c, "USE_MULT") != "NONE";
+        const double extra = out == "PCOUT" ? kDspPcoutExtra : 0;
+        if (in == "A") return (mult ? kDspAComb : kDspAbAddComb) + extra;
+        if (in == "B") return (mult ? kDspBComb : kDspAbAddComb) + extra;
+        if (in == "C") return kDspCComb + extra;
+        if (in == "PCIN") return kDspPcinComb + extra;
+        if (in == "CARRYCASCIN") return kDspCarryCascComb + extra;
+        if (in == "CARRYIN") return kDspCarryInComb + extra;
+        return kDspCtlComb + extra;
     }
     if (startsWith(t, "RAM")) {
         if (startsWith(in, "DPRA")) return startsWith(out, "DPO") ? kLutramComb : kNaN;
@@ -487,9 +539,18 @@ struct V3MapTiming::Impl final {
             // (the placer puts the chain in one column; nextpnr times it as 0).
             const std::string& dn = nodeName[size_t(n.driver)];
             const bool fromCo3 = dn.size() >= 6 && dn.compare(dn.size() - 6, 6, "/CO[3]") == 0;
+            // Likewise a DSP48E1's PCOUT to the PCIN above it, and its
+            // CARRYCASCOUT to CARRYCASCIN
+            const bool fromPcout = dn.find("/PCOUT[") != std::string::npos;
+            const bool fromCasc = dn.size() >= 13
+                                  && dn.compare(dn.size() - 13, 13, "/CARRYCASCOUT") == 0;
             for (const NodeId s : n.sinks) {
                 const std::string& sn = nodeName[size_t(s)];
-                const bool carryIn = fromCo3 && sn.size() >= 3 && sn.compare(sn.size() - 3, 3, "/CI") == 0;
+                const bool carryIn
+                    = (fromCo3 && sn.size() >= 3 && sn.compare(sn.size() - 3, 3, "/CI") == 0)
+                      || (fromPcout && sn.find("/PCIN[") != std::string::npos)
+                      || (fromCasc && sn.size() >= 12
+                          && sn.compare(sn.size() - 12, 12, "/CARRYCASCIN") == 0);
                 addEdge(EdgeType::INTERCONNECT, n.driver, s, carryIn ? 0.0 : d);
             }
         }
