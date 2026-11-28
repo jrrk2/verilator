@@ -2118,6 +2118,16 @@ private:
         if (F < 2) return;
         std::unordered_map<int, std::pair<size_t, size_t>> regOfVar;  // Q var -> (register, bit)
         std::vector<size_t> poUses(m_po.size(), 1);  // pins outside abc reading each PO
+        {
+            std::vector<bool> read(m_po.size(), false);  // cell pins share POs (buildPOs)
+            for (size_t ci = 0; ci < m_d.cells2.size(); ++ci)
+                for (size_t pi = 0; pi < m_d.cells2[ci].ins.size(); ++pi)
+                    for (size_t b = 0; b < m_d.cells2[ci].ins[pi].second.size(); ++b) {
+                        const size_t i = m_cellInPo[ci][pi] + b;
+                        if (read[i]) ++poUses[i];
+                        read[i] = true;
+                    }
+        }
         for (size_t ri = 0; ri < m_d.regs.size(); ++ri) {
             const Design::Reg& r = m_d.regs[ri];
             if (r.latch) continue;
@@ -3238,11 +3248,20 @@ private:
             ro.rst = addPO(r.rst);
             m_regPo.push_back(ro);
         }
+        // A pin of the same bits as one before reads that one's outputs: abc gives every output
+        // a driver of its own, so the byte lanes of a memory, alike but for their data, would
+        // each have a copy of the address logic -- unread, for the lanes put back into one
+        // block RAM (mergeLanes)
+        std::map<Vec, int> pinPo;
         for (const Design::Cell& c : m_d.cells2) {
             std::vector<int> pos;
             for (const auto& pin : c.ins) {
-                pos.push_back(m_po.size());
-                for (const int l : pin.second) addPO(l);
+                Vec lits;
+                for (const int l : pin.second) lits.push_back(m_aig.resolve(l));
+                const auto it = pinPo.emplace(lits, static_cast<int>(m_po.size())).first;
+                pos.push_back(it->second);
+                if (it->second == static_cast<int>(m_po.size()))
+                    for (const int l : lits) addPO(l);
             }
             m_cellInPo.push_back(pos);
         }
@@ -6027,14 +6046,12 @@ private:
             MemPins pins = lp[first];
             pins.ins["wdata"].clear();
             for (auto& kv : pins.outs) kv.second.clear();
-            std::string weAny = "\"0\"";
             int lo = 0;
             for (size_t k = first; k < last; ++k) {
                 const Design::Cell& c = m_d.cells2[lanes[k]];
                 const int w = widths[k];
                 const std::string we = lp[k].ins["we"].empty() ? "\"0\"" : lp[k].ins["we"][0];
                 for (int b = lo; b < lo + w; b += 8) pins.weBytes.push_back(we);
-                weAny = orNet(weAny, we);
                 const std::vector<std::string>& wd = lp[k].ins["wdata"];
                 for (int b = 0; b < w; ++b)
                     pins.ins["wdata"].push_back(b < static_cast<int>(wd.size()) ? wd[b]
@@ -6060,7 +6077,7 @@ private:
                 }
                 lo += w;
             }
-            pins.ins["we"] = {weAny};
+            pins.ins.erase("we");  // the lanes' are in weBytes (wordWe)
             groups.emplace_back(merged, pins);
         }
         if (v3Global.opt.structOnlyReport())
@@ -6071,6 +6088,18 @@ private:
     }
     void emitMemory(const Design::Cell& c, const std::vector<int>& inPo) {
         emitMemory(c, memPins(c, inPo));
+    }
+    // The write enable of a whole word: the pin's, or, for byte lanes put back into one memory
+    // (weBytes), the OR of the lanes', made when a port enable reads it
+    std::string wordWe(const MemPins& pins) {
+        if (pins.weBytes.empty()) {
+            const auto it = pins.ins.find("we");
+            return it == pins.ins.end() || it->second.empty() ? "\"0\"" : it->second[0];
+        }
+        std::string we = "\"0\"";
+        for (size_t i = 0; i < pins.weBytes.size(); ++i)
+            if (!i || pins.weBytes[i] != pins.weBytes[i - 1]) we = orNet(we, pins.weBytes[i]);
+        return we;
     }
     static std::string jsonStr(const std::string& v) {
         std::string o = "\"";
@@ -6206,8 +6235,7 @@ private:
             }
         } else {
             const std::string clk = bit0(pinNets("clk"), "\"0\"");
-            std::vector<std::string> we = pinNets("we"), waddr = pinNets("waddr"),
-                                     wdata = pinNets("wdata");
+            std::vector<std::string> waddr = pinNets("waddr"), wdata = pinNets("wdata");
             if (c.type == "memory_sp") waddr = pinNets("addr");
             const bool is1w1r = c.type == "memory_1w1r_sync";
             std::vector<std::string> re1 = pinNets(is1w1r ? "re" : "re1");
@@ -6218,7 +6246,8 @@ private:
                 = outNets(is1w1r || c.type == "memory_sp" ? "rdata" : "rdata1");
             std::vector<std::string> rd2 = outNets("rdata2");
             const bool twoReads = !rd2.empty();
-            const std::string weBit = bit0(we, "\"0\"");
+            // a merged memory's WEA comes from weBytes
+            const std::string weBit = pins.weBytes.empty() ? wordWe(pins) : "\"0\"";
             const std::string re1Bit = bit0(re1, "\"1\"");
             const std::string re2Bit = bit0(re2, "\"1\"");
             P[0].clk = P[1].clk = clk;
@@ -6243,7 +6272,8 @@ private:
                               "would change in every write");
                     return;
                 }
-                P[0].en = orNet(weBit, firstShares ? re1Bit : re2Bit);
+                const std::string reShared = firstShares ? re1Bit : re2Bit;
+                P[0].en = reShared == "\"1\"" ? reShared : orNet(wordWe(pins), reShared);
                 P[0].addr = waddr;
                 P[0].dout = firstShares ? rd1 : rd2;
                 P[0].mode = "READ_FIRST";
@@ -6259,7 +6289,7 @@ private:
                              " block RAM");
                 return;
             } else {
-                P[0].en = weBit;
+                P[0].en = wordWe(pins);
                 P[0].addr = waddr;
                 P[1].en = re1Bit;
                 P[1].addr = ra1;
@@ -6562,8 +6592,7 @@ private:
         };
         const bool sp = c.type == "memory_sp" || c.type == "memory_sp_sync";
         const std::string clk = pinNets("clk").empty() ? "\"0\"" : pinNets("clk")[0];
-        const std::vector<std::string> we = pinNets("we");
-        const std::string weBit = we.empty() ? "\"0\"" : we[0];
+        const std::string weBit = wordWe(pins);
         const std::vector<std::string> waddr = pinNets(sp ? "addr" : "waddr");
         const std::vector<std::string> wdata = pinNets("wdata");
         std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>>
