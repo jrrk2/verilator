@@ -73,32 +73,41 @@ module RAMB36E1 #(parameter RAM_MODE = "TDP", parameter WRITE_MODE_A = "READ_FIR
 endmodule
 
 module tb;
-  reg clk = 0, we = 0;
+  reg clk = 0, we = 0, re = 0;
+  reg [3:0] be = 0;
   reg [10:0] wa = 0, ra = 0;
   reg [31:0] wd = 0;
-  wire [31:0] idle_q, live_q;
-  t dut(.clk(clk), .we(we), .wa(wa), .ra(ra), .wd(wd), .idle_q(idle_q), .live_q(live_q));
+  wire [31:0] idle_q, live_q, cat_q;
+  t dut(.clk(clk), .we(we), .re(re), .be(be), .wa(wa), .ra(ra), .wd(wd), .idle_q(idle_q),
+        .live_q(live_q), .cat_q(cat_q));
   // the behaviour, from memories that start 0 as the block RAMs do
   reg [31:0] fifo[1024];
-  reg [31:0] live_e = 0;
-  initial for (int i = 0; i < 1024; ++i) fifo[i] = 0;
+  reg [31:0] cat[512];
+  reg [31:0] live_e = 0, cat_e = 0;
+  initial begin
+    for (int i = 0; i < 1024; ++i) fifo[i] = 0;
+    for (int i = 0; i < 512; ++i) cat[i] = 0;
+  end
   always @(posedge clk) begin
     live_e <= fifo[ra[9:0]];
+    if (re) cat_e <= cat[ra[8:0]];
     if (we && wa[9:0] != ra[9:0]) fifo[wa[9:0]] <= wd;
+    for (int b = 0; b < 4; ++b) if (we & be[b]) cat[wa[8:0]][8*b+:8] <= wd[8*b+:8];
   end
   reg [63:0] lfsr = 64'h5aef0c8d_d70a4497;
   initial begin
     for (int i = 0; i < 20000; ++i) begin
       lfsr = {lfsr[62:0], lfsr[63] ^ lfsr[62] ^ lfsr[60] ^ lfsr[59]};
-      we = lfsr[5];
+      {we, re, be} = lfsr[5:0];
       // a few addresses often, so reads find what was written; all of them now and then
       wa = lfsr[6] ? lfsr[17:7] : {8'(lfsr[17:7] >> 8), 3'(lfsr[20:18])};
       ra = lfsr[21] ? lfsr[32:22] : {8'(lfsr[32:22] >> 8), 3'(lfsr[35:33])};
       wd = lfsr[63:32] ^ lfsr[31:0];
       #1 clk = 1;
       #1 clk = 0;
-      if (idle_q !== 0 || live_q !== live_e) begin
-        $write("%%Error: step %0d: idle %h, live %h/%h\n", i, idle_q, live_q, live_e);
+      if (idle_q !== 0 || live_q !== live_e || cat_q !== cat_e) begin
+        $write("%%Error: step %0d: idle %h, live %h/%h, cat %h/%h\n", i, idle_q, live_q,
+               live_e, cat_q, cat_e);
         $stop;
       end
     end

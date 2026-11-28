@@ -21,6 +21,9 @@ test.compile(verilator_flags2=[
 # the FIFO never written is no block RAM, the one written is
 test.file_grep_count(mapped, r'"u_idle_[^"]*": \{[^\n]*"type": "RAMB36E1"', 0)
 test.file_grep_count(mapped, r'"u_live_[^"]*": \{[^\n]*"type": "RAMB36E1"', 1)
+# byte arrays read into one register: a block RAM each
+test.file_grep_count(mapped, r'"m[0-3]_inst[^"]*": \{[^\n]*"type": "RAMB36E1"', 4)
+test.file_grep_not(mapped, r'"type": "RAM64X1D"')
 
 test.compile(top_filename='t/t_synth_map_mem_tb.v',
              verilator_flags2=['--binary', '--top-module', 'tb', verilog])

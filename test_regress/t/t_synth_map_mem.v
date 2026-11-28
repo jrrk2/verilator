@@ -13,9 +13,22 @@ module fifo(input clk, input w_valid, input [9:0] wa, input [9:0] ra, input [31:
     rd <= mem[ra];
   end
 endmodule
-module t(input clk, input we, input [10:0] wa, input [10:0] ra, input [31:0] wd,
-         output [31:0] idle_q, output [31:0] live_q);
+module t(input clk, input we, input re, input [3:0] be, input [10:0] wa, input [10:0] ra,
+         input [31:0] wd, output [31:0] idle_q, output [31:0] live_q, output reg [31:0] cat_q);
   // Written nowhere in this instance: no block RAM, every read 0
   fifo u_idle(.clk(clk), .w_valid(1'b0), .wa(wa[9:0]), .ra(ra[9:0]), .wd(wd), .rd(idle_q));
   fifo u_live(.clk(clk), .w_valid(we), .wa(wa[9:0]), .ra(ra[9:0]), .wd(wd), .rd(live_q));
+
+  // Byte arrays read together into one register: each a synchronous read, a block RAM
+  reg [7:0] m0[512];
+  reg [7:0] m1[512];
+  reg [7:0] m2[512];
+  reg [7:0] m3[512];
+  always @(posedge clk) begin
+    if (we & be[0]) m0[wa[8:0]] <= wd[7:0];
+    if (we & be[1]) m1[wa[8:0]] <= wd[15:8];
+    if (we & be[2]) m2[wa[8:0]] <= wd[23:16];
+    if (we & be[3]) m3[wa[8:0]] <= wd[31:24];
+    if (re) cat_q <= {m3[ra[8:0]], m2[ra[8:0]], m1[ra[8:0]], m0[ra[8:0]]};
+  end
 endmodule
