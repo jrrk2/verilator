@@ -1255,6 +1255,12 @@ public:
             m_aig.setScope(it->second);
         };
         e.run(m_top, m_d);
+        {
+            const int unwritten = dropUnwrittenMemories();
+            if (unwritten && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-mem: " << unwritten
+                          << " memories never written removed, their reads 0\n";
+        }
         m_aig.buildMuls();
         const int deadDsps = m_aig.pruneDsps();
         const int idleChains = m_aig.bypassIdleChains();
@@ -2239,6 +2245,46 @@ private:
         }
         memo.emplace(lit, res);
         return res;
+    }
+    // 0 or 1 where `lit` is a constant once its inputs are resolved (an AND built before the
+    // tie-off of a port it reads was known), -1 where it is not (or is deeper than `depth`)
+    int constValue(int lit, std::unordered_map<int, int>& memo, int depth) {
+        lit = m_aig.resolve(lit);
+        const int v = lit >> 1;
+        if (!v) return lit & 1;
+        if (m_aig.isPlaceholder(v) || depth <= 0) return -1;
+        auto it = memo.find(v);
+        if (it == memo.end()) {
+            const int a = constValue(m_aig.fanin(v).first, memo, depth - 1);
+            const int b = a == 0 ? 0 : constValue(m_aig.fanin(v).second, memo, depth - 1);
+            it = memo.emplace(v, a == 0 || b == 0 ? 0 : a == 1 && b == 1 ? 1 : -1).first;
+        }
+        return it->second < 0 ? -1 : it->second ^ (lit & 1);
+    }
+    // A memory whose write enables are all constant 0 in the flat design (a FIFO whose writer
+    // this instance ties off) keeps its power-up contents.  With no image those are 0: the
+    // cell goes, and its read data (a synchronous read's output register too) is 0.
+    // -> the memories removed
+    int dropUnwrittenMemories() {
+        std::vector<Design::Cell> kept;
+        for (Design::Cell& c : m_d.cells2) {
+            bool unwritten
+                = c.type.rfind("memory_", 0) == 0 && paramStr(c, "INIT_FILE").size() <= 2;
+            std::unordered_map<int, int> memo;
+            for (const auto& in : c.ins) {
+                if (in.first != "we" && in.first != "we1" && in.first != "we2") continue;
+                for (const int l : in.second) unwritten &= constValue(l, memo, 64) == 0;
+            }
+            if (!unwritten) {
+                kept.push_back(std::move(c));
+                continue;
+            }
+            for (const auto& out : c.outs)
+                for (const int l : out.second) m_aig.equate(m_aig.resolve(l), m_aig.F());
+        }
+        const int dropped = static_cast<int>(m_d.cells2.size() - kept.size());
+        m_d.cells2 = std::move(kept);
+        return dropped;
     }
     // -> the number of flip-flops given an enable (or a wider one)
     int extractEnables() {
