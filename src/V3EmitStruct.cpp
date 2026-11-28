@@ -1112,6 +1112,8 @@ private:
                     m_genPrefix += sanitizeName(gp->prettyName()) + "_";
                 }
                 lowerPass(gp->itemsp());
+            } else if (portDefaultp(nodep)) {
+                // the instance's parent connects it to an unconnected port (lowerCell)
             } else if (VN_IS(nodep, Initial) || VN_IS(nodep, InitialStatic)) {
                 if (!harvestReadMem(VN_AS(nodep, NodeProcedure)->stmtsp())
                     && !harvestMemInit(VN_AS(nodep, NodeProcedure)->stmtsp())
@@ -1141,6 +1143,17 @@ private:
                 warnNode(nodep, "unsupported module item dropped");
             }
         }
+    }
+
+    // An input port's declaration value (`input logic a = 1'b0;`) is the port's value only
+    // where an instance leaves it unconnected (IEEE 1800-2023 23.2.2.4).  V3LinkParse makes it
+    // an initial static block of its own; this returns its assignment, or nullptr.
+    static AstAssign* portDefaultp(AstNode* nodep) {
+        AstInitialStatic* const ip = VN_CAST(nodep, InitialStatic);
+        AstAssign* const asp = ip ? VN_CAST(ip->stmtsp(), Assign) : nullptr;
+        const AstVarRef* const refp = asp ? VN_CAST(asp->lhsp(), VarRef) : nullptr;
+        if (!refp || !refp->varp()->isInput() || !VN_IS(asp->rhsp(), Const)) return nullptr;
+        return asp;
     }
 
     // `initial $readmemh("file", mem);` -> INIT_FILE on the memory primitive.
@@ -1737,7 +1750,14 @@ private:
             const std::string pinName
                 = sanitizeName(pinp->modVarp() ? pinp->modVarp()->prettyName() : pinp->name());
             if (!pinp->exprp()) {
-                it.pins.push_back({pinName, ""});
+                SExpr dflt;
+                for (AstNode* sp = cp->modp() ? cp->modp()->stmtsp() : nullptr; sp;
+                     sp = sp->nextp()) {
+                    AstAssign* const asp = portDefaultp(sp);
+                    if (asp && VN_AS(asp->lhsp(), VarRef)->varp() == pinp->modVarp())
+                        dflt = lowerExpr(asp->rhsp(), env);
+                }
+                pinIn(it, pinName, dflt);
                 continue;
             }
             AstNodeExpr* const ep = VN_CAST(pinp->exprp(), NodeExpr);
