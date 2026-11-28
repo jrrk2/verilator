@@ -1561,6 +1561,13 @@ Summary:
    functions, clocks and controls are identical; by default they are merged
    into one register with the fanout of both.
 
+.. option:: --map-only-keep-priority-chains
+
+   With :vlopt:`--map-only-output`, keep priority selects (``if (x[i]) n =
+   i`` in a loop, nested ``?:``) as the source's chain of gates, one per
+   case; by default a chain is rebuilt as a balanced tree where that is
+   shallower, so a leading-zero count of n bits is about log2(n) gates deep.
+
 .. option:: --map-only-keep-sum-chains
 
    With :vlopt:`--map-only-output`, keep chained additions (``a + b + c +
@@ -1591,7 +1598,8 @@ Summary:
 
    With :vlopt:`--map-only-output`, put no IBUF, OBUF or BUFG cells on the
    top module's ports: the top is a block to be instantiated in another
-   netlist, not the chip.
+   netlist, not the chip, and its ports need no package pins in the
+   constraints file.
 
 .. option:: --map-only-no-wide-lut
 

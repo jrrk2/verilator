@@ -170,6 +170,9 @@ public:
         if (isTrue(s)) return a1;
         if (isFalse(s)) return a0;
         if (a0 == a1) return a0;
+        // A constant case is one gate, so a chain of them is one gate per case (balanceChains)
+        if (isConst(a1)) return isTrue(a1) ? OR(s, a0) : AND(s ^ 1, a0);
+        if (isConst(a0)) return isTrue(a0) ? OR(s ^ 1, a1) : AND(s, a1);
         return OR(AND(s, a1), AND(s ^ 1, a0));
     }
     // ---- word level (same as the CNF backend) ----
@@ -635,6 +638,135 @@ public:
         m_chains = std::move(kept);
         m_chainHash.clear();
         return trees;
+    }
+    // A priority select -- if (x[i]) n = i in a loop, nested ?: -- elaborates
+    // to a chain of ANDs, each gating the one below with a side input, one per
+    // case.  The chain mixes ANDs and ORs, so abc's balancing (of AND
+    // supergates) and its depth-oriented mapping keep it linear.  Each gate,
+    // complemented or not, is a function of the one below, w -> w & s or
+    // w -> w | ~s, and so is any series of them, w -> (w & a) | b, as
+    // generate and propagate compose in carry lookahead: composed as a
+    // balanced tree, about 2 log2(n) gates deep.
+    struct Step final {
+        int a, b;  // w -> (w & a) | b
+    };
+    Step compose(const Step& outer, const Step& inner) {
+        // (inner.b & outer.a) | outer.b is inner.b | outer.b where outer.a = ~outer.b:
+        // a series of ORs stays one OR tree, and every a of a priority select is
+        // the one "no case below is taken" whichever data it selects
+        const int b = outer.a == (outer.b ^ 1) ? inner.b : AND(inner.b, outer.a);
+        return {AND(inner.a, outer.a), OR(b, outer.b)};
+    }
+    Step composeRange(const std::vector<Step>& steps, size_t lo, size_t hi) {
+        if (hi - lo == 1) return steps[lo];
+        const size_t mid = (lo + hi) / 2;
+        return compose(composeRange(steps, lo, mid), composeRange(steps, mid, hi));
+    }
+    // Every chain, a path of single-fanout ANDs followed through the deeper
+    // fanin, is rebuilt where the tree is shallower, its top gate rewritten in
+    // place.  roots: every literal the design reads.  Returns the chains
+    // rebuilt.
+    int balanceChains(const Vec& roots) {
+        const size_t nOld = m_fan.size();
+        // The live gates in topological order, with their fanout and depth
+        std::vector<int> refs(nOld, 0), level(nOld, 0), order;
+        std::vector<char> state(nOld, 0);  // 1 visiting, 2 done
+        std::vector<int> stack;
+        for (const int l : roots) {
+            stack.push_back(resolve(l) >> 1);
+            ++refs[stack.back()];
+        }
+        while (!stack.empty()) {
+            const int v = stack.back();
+            if (!v || isPlaceholder(v) || state[v] == 2) {
+                stack.pop_back();
+                continue;
+            }
+            const int a = resolve(m_fan[v].first) >> 1, b = resolve(m_fan[v].second) >> 1;
+            if (!state[v]) {
+                state[v] = 1;
+                for (const int f : {a, b}) {
+                    ++refs[f];
+                    stack.push_back(f);
+                }
+                continue;
+            }
+            stack.pop_back();
+            state[v] = 2;
+            level[v] = 1 + std::max(level[a], level[b]);
+            order.push_back(v);
+        }
+        // The depth of a gate the rebuilt logic reuses or adds.  Every gate
+        // above a chain's top is deeper than it, so the tree is accepted only
+        // if it contains no such gate, nor the top itself.
+        std::unordered_map<int, int> memo;
+        const auto knownLevel = [&](int v) {
+            if (!v || isPlaceholder(v)) return 0;
+            if (static_cast<size_t>(v) < nOld && state[v] == 2) return level[v];
+            const auto it = memo.find(v);
+            return it == memo.end() ? -1 : it->second;
+        };
+        const auto levelOf = [&](int v) {
+            stack.assign(1, v);
+            while (!stack.empty()) {
+                const int u = stack.back();
+                if (knownLevel(u) >= 0) {
+                    stack.pop_back();
+                    continue;
+                }
+                const int a = resolve(m_fan[u].first) >> 1, b = resolve(m_fan[u].second) >> 1;
+                const int la = knownLevel(a), lb = knownLevel(b);
+                if (la >= 0 && lb >= 0) {
+                    memo[u] = 1 + std::max(la, lb);
+                    stack.pop_back();
+                }
+                if (la < 0) stack.push_back(a);
+                if (lb < 0) stack.push_back(b);
+            }
+            return knownLevel(v);
+        };
+        std::vector<char> inChain(nOld, 0);
+        const int scope = m_scope;
+        int rebuilt = 0;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {  // tops before what they read
+            const int top = *it;
+            if (inChain[top]) continue;
+            std::vector<std::pair<int, int>> gates;  // side input, link complemented
+            int below;
+            int u = top;
+            while (true) {
+                int side = resolve(m_fan[u].first), link = resolve(m_fan[u].second);
+                if (level[side >> 1] > level[link >> 1]) std::swap(side, link);
+                gates.emplace_back(side, link & 1);
+                below = link;
+                u = link >> 1;
+                if (!u || isPlaceholder(u) || refs[u] != 1) break;
+                inChain[u] = 1;
+            }
+            if (gates.size() < 3) continue;  // two gates are no deeper than their tree
+            // Each gate as a step on w, the gate below or below's variable,
+            // complemented where that makes the step an AND or an OR (sense)
+            std::vector<Step> steps(gates.size());
+            bool sense = false;
+            for (size_t j = gates.size(); j--;) {
+                const int s = gates[j].first;
+                sense = sense != static_cast<bool>(gates[j].second);
+                steps[j] = {s, sense ? s ^ 1 : 0};  // ~(s & ~w) = w | ~s
+            }
+            setScope(scopeOf(top));
+            const Step f = composeRange(steps, 0, steps.size());
+            // top ^ sense = (z & a) | b = (z | b) & (a | b), z below's variable
+            const int z = below & ~1;
+            const int x = sense ? OR(z ^ 1, f.a ^ 1) : OR(z, f.b);
+            const int y = sense ? f.b ^ 1 : OR(f.a, f.b);
+            if (isConst(x) || isConst(y) || (x >> 1) == (y >> 1)) continue;
+            memo.clear();
+            if (1 + std::max(levelOf(x >> 1), levelOf(y >> 1)) >= level[top]) continue;
+            m_fan[top] = {std::min(x, y), std::max(x, y)};
+            ++rebuilt;
+        }
+        setScope(scope);
+        return rebuilt;
     }
     static bool allConst(const Vec& v) {
         for (const int l : v)
@@ -1255,6 +1387,12 @@ public:
             m_aig.setScope(it->second);
         };
         e.run(m_top, m_d);
+        {
+            const int unwritten = dropUnwrittenMemories();
+            if (unwritten && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-mem: " << unwritten
+                          << " memories never written removed, their reads 0\n";
+        }
         m_aig.buildMuls();
         const int deadDsps = m_aig.pruneDsps();
         const int idleChains = m_aig.bypassIdleChains();
@@ -1287,6 +1425,12 @@ public:
                           << inputs << " into A/B registers\n";
         }
         buildPOs();
+        if (!v3Global.opt.mapOnlyKeepPriorityChains()) {
+            const int chains = m_aig.balanceChains(m_po);
+            if (chains && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-chains: " << chains
+                          << " chains of gates rebuilt as balanced trees\n";
+        }
         const std::string base = filename.empty() ? v3Global.opt.mapOnlyEdif() : filename;
         const std::string aig = base + ".aig";
         const std::string blif = base + ".blif";
@@ -2239,6 +2383,46 @@ private:
         }
         memo.emplace(lit, res);
         return res;
+    }
+    // 0 or 1 where `lit` is a constant once its inputs are resolved (an AND built before the
+    // tie-off of a port it reads was known), -1 where it is not (or is deeper than `depth`)
+    int constValue(int lit, std::unordered_map<int, int>& memo, int depth) {
+        lit = m_aig.resolve(lit);
+        const int v = lit >> 1;
+        if (!v) return lit & 1;
+        if (m_aig.isPlaceholder(v) || depth <= 0) return -1;
+        auto it = memo.find(v);
+        if (it == memo.end()) {
+            const int a = constValue(m_aig.fanin(v).first, memo, depth - 1);
+            const int b = a == 0 ? 0 : constValue(m_aig.fanin(v).second, memo, depth - 1);
+            it = memo.emplace(v, a == 0 || b == 0 ? 0 : a == 1 && b == 1 ? 1 : -1).first;
+        }
+        return it->second < 0 ? -1 : it->second ^ (lit & 1);
+    }
+    // A memory whose write enables are all constant 0 in the flat design (a FIFO whose writer
+    // this instance ties off) keeps its power-up contents.  With no image those are 0: the
+    // cell goes, and its read data (a synchronous read's output register too) is 0.
+    // -> the memories removed
+    int dropUnwrittenMemories() {
+        std::vector<Design::Cell> kept;
+        for (Design::Cell& c : m_d.cells2) {
+            bool unwritten
+                = c.type.rfind("memory_", 0) == 0 && paramStr(c, "INIT_FILE").size() <= 2;
+            std::unordered_map<int, int> memo;
+            for (const auto& in : c.ins) {
+                if (in.first != "we" && in.first != "we1" && in.first != "we2") continue;
+                for (const int l : in.second) unwritten &= constValue(l, memo, 64) == 0;
+            }
+            if (!unwritten) {
+                kept.push_back(std::move(c));
+                continue;
+            }
+            for (const auto& out : c.outs)
+                for (const int l : out.second) m_aig.equate(m_aig.resolve(l), m_aig.F());
+        }
+        const int dropped = static_cast<int>(m_d.cells2.size() - kept.size());
+        m_d.cells2 = std::move(kept);
+        return dropped;
     }
     // -> the number of flip-flops given an enable (or a wider one)
     int extractEnables() {
@@ -4829,9 +5013,9 @@ private:
         //    reads is an error wherever it is: the netlist would give a place and route tool an
         //    input to tie off as it pleases, and a bitstream that does something else than the
         //    design.
-        // 2. With a constraints file (--map-only-sdc, or --map-only-pins for the pins alone):
-        //    every port bit of this netlist has a pin, and
-        //    every pin assignment names a port bit of this netlist, as this netlist names it.
+        // 2. With a constraints file (--map-only-sdc, or --map-only-pins for the pins alone) and
+        //    pads on the ports (no --map-only-no-iobuf): every port bit of this netlist has a pin,
+        //    and every pin assignment names a port bit of this netlist, as this netlist names it.
         //    A one-bit vector `output [0:0] cs_n` is the scalar cs_n here, so a constraint on
         //    cs_n[0] assigns nothing and place and route puts the pad where it likes; nextpnr
         //    says nothing of either.
@@ -4853,7 +5037,7 @@ private:
             // A constraints file with no pin assignment at all is not let off: a design with
             // ports and no pins can only be one that talks through JTAG alone, and then it has
             // no ports to check.
-            if (!m_pinFile.empty()) {
+            if (!m_pinFile.empty() && !v3Global.opt.mapOnlyNoIobuf()) {
                 std::set<std::string> bits;
                 for (const PortRec& pr : m_portRecs) {
                     if (pr.bits.size() == 1) {
@@ -5736,7 +5920,8 @@ private:
     // V3EmitStruct splits a memory written in byte lanes (`if (wen[k])
     // mem[a][8k +: 8] <= d[8k +: 8]`) into one memory per lane, X_lane0 ..
     // X_laneN, alike but for we / wdata / rdata.  Lanes on byte boundaries
-    // go back together here, as many as fit one x36 tile (32 data bits), into
+    // go back together here, as many as fit one tile (32 data bits at x36 up to
+    // 1K words, 16 at x18 up to 2K), into
     // block RAMs with a write enable per byte (WEA[3:0]): picosoc's 256 x 32
     // memory is one RAMB36E1, not four, and a wider memory is one tile per
     // four byte lanes (a cache of 1024 x 512 bits with 64 byte enables: 16
@@ -5778,8 +5963,10 @@ private:
         if (lanes.size() < 2) return {};
         const int aw = paramOf(c0, "ADDR_WIDTH", 1);
         const int depth = paramOf(c0, "DEPTH", 1 << aw);
-        if (depth > 1024)  // x36 tiles hold 1K words; deeper lanes need a tile each anyway
-            return no(std::to_string(depth) + " words deep, over the 1024 of a 32-bit tile");
+        // the data bits of the widest tile shape holding all the words: 1K x36, 2K x18
+        const int tileBits = depth <= 1024 ? 32 : depth <= 2048 ? 16 : 0;
+        if (!tileBits)  // x9 tiles hold one byte lane: nothing to share
+            return no(std::to_string(depth) + " words deep, over the 2048 of a 16-bit tile");
         std::vector<MemPins> lp;
         std::vector<int> widths;
         bool anyImage = false;
@@ -5793,13 +5980,13 @@ private:
                 if (prm.first == "INIT_FILE" && prm.second.size() > 2) anyImage = true;
             lp.push_back(memPins(c, m_cellInPo[cj]));
         }
-        // The tiles: lanes in order, as many to a tile as fit its 32 data bits.  Every lane of
+        // The tiles: lanes in order, as many to a tile as fit its data bits.  Every lane of
         // a tile but its last must end on a byte, as WEA enables whole bytes.
         std::vector<std::pair<size_t, size_t>> tiles;  // [first lane, one past the last)
         for (size_t k = 0; k < lanes.size();) {
             size_t e = k;
             int total = 0;
-            while (e < lanes.size() && total % 8 == 0 && total + widths[e] <= 32)
+            while (e < lanes.size() && total % 8 == 0 && total + widths[e] <= tileBits)
                 total += widths[e++];
             if (e == k) return no("a lane wider than a tile");
             tiles.emplace_back(k, e);
@@ -6081,18 +6268,21 @@ private:
         }
         // Tile plan: RAMB36E1 only, in the lane widths the open flow has been
         // seen to get right on hardware: x36 (32 data bits), x9 (8) and x1.
+        // x18 (16), not yet seen on hardware, for a memory of 1025..2048 words
+        // wider than a byte: half the x9 tiles (two byte lanes in one, WEA[1:0]).
         // x2/x4 came out of an earlier nextpnr miscompiled (bytecode/fpga/
         // vc707-ethmin notes), so they are used only with
         // --map-only-bram-x2-x4: a memory of 4097..8192 words then takes x4
         // tiles and one of 8193..16384 words x2, a quarter and a half of the
         // x1 tiles it would otherwise need (and of the loads on its address).
-        // x18 / RAMB18E1 are unproven and not used.
+        // RAMB18E1 is unproven and not used.
         // Deeper memories use x1 lanes in 32K blocks with a registered block
         // select (tdp_ram32's scheme).
         int tw = 1;
         const char* prim = "RAMB36E1";
-        for (const int cand : {32, 8, 4, 2, 1}) {
+        for (const int cand : {32, 16, 8, 4, 2, 1}) {
             if ((cand == 4 || cand == 2) && !v3Global.opt.mapOnlyBramX2X4()) continue;
+            if (cand == 16 && dw <= 8) continue;  // x18 would hold no more of it than x9
             if (32768 / cand >= depth) {
                 tw = cand;
                 break;
@@ -6314,16 +6504,17 @@ private:
     }
     // Port A's write enables for the tile holding data bits [lo, lo+sw): one
     // we for the whole port, or, for a byte-lane memory, the lane's we on each
-    // byte.  In x36 mode WEA[j] enables byte j of the tile; narrower tiles
-    // hold one byte or less and use WEA[0] (all four tied alike, UG473).
+    // byte.  In x36 mode WEA[j] enables byte j of the tile, in x18 mode WEA[j % 2];
+    // narrower tiles hold one byte or less and use WEA[0] (all four tied alike, UG473).
     static std::vector<std::string> weaBits(const std::string& we,
                                             const std::vector<std::string>& weBytes, int lo,
                                             int sw, int tw, int weaW) {
         std::vector<std::string> v(weaW, we);
         if (weBytes.empty()) return v;
+        const int bytes = std::max(tw / 8, 1);
         for (int j = 0; j < weaW; ++j) {
-            const size_t byte = tw >= 32 ? lo / 8 + j : lo / 8;
-            if (tw >= 32 && 8 * j >= sw)
+            const size_t byte = lo / 8 + j % bytes;
+            if (8 * (j % bytes) >= sw)
                 v[j] = "\"0\"";
             else
                 v[j] = weBytes[std::min(byte, weBytes.size() - 1)];

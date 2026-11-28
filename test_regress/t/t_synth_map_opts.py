@@ -16,8 +16,9 @@ test.compile(verilator_flags2=[
     '--map-only-output', mapped, '--map-only-verilog', verilog, '--map-only-edif', edif,
     '--map-only-edif-flat', '--map-only-meminit', meminit, '--map-only-keep-temps',
     '--map-only-no-iobuf', '--map-only-no-wide-lut', '--map-only-keep-equivalent-registers',
-    '--map-only-keep-sum-chains', '--map-only-whole-program', '--map-only-max-fanout', '8',
-    '--map-only-bram-cascade', '--map-only-abc-script', "'strash; dc2; if'"
+    '--map-only-keep-priority-chains', '--map-only-keep-sum-chains', '--map-only-whole-program',
+    '--map-only-max-fanout', '8', '--map-only-bram-cascade', '--map-only-abc-script',
+    "'strash; dc2; if'"
 ],
              verilator_make_gmake=False,
              make_top_shell=False,

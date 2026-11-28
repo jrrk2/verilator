@@ -318,6 +318,7 @@ class StructModule final {
         SExpr sel, in0, in1;
     };
     std::unordered_map<std::string, MuxInfo> m_muxes;
+    std::unordered_map<std::string, std::vector<SExpr>> m_concats;  // wire -> its parts, MSB first
     // Operator cells already built, by primitive, width and operand text:
     // nets are single-assignment, so the same key is the same value
     std::unordered_map<std::string, SExpr> m_opCache;
@@ -1112,6 +1113,8 @@ private:
                     m_genPrefix += sanitizeName(gp->prettyName()) + "_";
                 }
                 lowerPass(gp->itemsp());
+            } else if (portDefaultp(nodep)) {
+                // the instance's parent connects it to an unconnected port (lowerCell)
             } else if (VN_IS(nodep, Initial) || VN_IS(nodep, InitialStatic)) {
                 if (!harvestReadMem(VN_AS(nodep, NodeProcedure)->stmtsp())
                     && !harvestMemInit(VN_AS(nodep, NodeProcedure)->stmtsp())
@@ -1141,6 +1144,17 @@ private:
                 warnNode(nodep, "unsupported module item dropped");
             }
         }
+    }
+
+    // An input port's declaration value (`input logic a = 1'b0;`) is the port's value only
+    // where an instance leaves it unconnected (IEEE 1800-2023 23.2.2.4).  V3LinkParse makes it
+    // an initial static block of its own; this returns its assignment, or nullptr.
+    static AstAssign* portDefaultp(AstNode* nodep) {
+        AstInitialStatic* const ip = VN_CAST(nodep, InitialStatic);
+        AstAssign* const asp = ip ? VN_CAST(ip->stmtsp(), Assign) : nullptr;
+        const AstVarRef* const refp = asp ? VN_CAST(asp->lhsp(), VarRef) : nullptr;
+        if (!refp || !refp->varp()->isInput() || !VN_IS(asp->rhsp(), Const)) return nullptr;
+        return asp;
     }
 
     // `initial $readmemh("file", mem);` -> INIT_FILE on the memory primitive.
@@ -1737,7 +1751,14 @@ private:
             const std::string pinName
                 = sanitizeName(pinp->modVarp() ? pinp->modVarp()->prettyName() : pinp->name());
             if (!pinp->exprp()) {
-                it.pins.push_back({pinName, ""});
+                SExpr dflt;
+                for (AstNode* sp = cp->modp() ? cp->modp()->stmtsp() : nullptr; sp;
+                     sp = sp->nextp()) {
+                    AstAssign* const asp = portDefaultp(sp);
+                    if (asp && VN_AS(asp->lhsp(), VarRef)->varp() == pinp->modVarp())
+                        dflt = lowerExpr(asp->rhsp(), env);
+                }
+                pinIn(it, pinName, dflt);
                 continue;
             }
             AstNodeExpr* const ep = VN_CAST(pinp->exprp(), NodeExpr);
@@ -2213,6 +2234,28 @@ private:
         return out;
     }
 
+    // `q <= d` where d is a memory read port the register can be the synchronous output of:
+    // record it as that port's register (re-emitted from m_deferred if it cannot be)
+    bool absorbSyncRead(const std::string& q, const std::vector<std::string>& qRefs,
+                        const SExpr& d, const SExpr& en,
+                        const std::vector<std::pair<std::string, bool>>& enPath, int width) {
+        const auto rp = d.isIdent ? m_readPorts.find(d.text) : m_readPorts.end();
+        if (rp == m_readPorts.end()) return false;
+        SMem& m = m_mems.at(rp->second.first);
+        if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
+        SMem::SyncRead& sr = m.sync[rp->second.second];
+        if (sr.used) return false;
+        sr.used = true;
+        sr.en = en;
+        sr.path = enPath;
+        sr.q = q;
+        sr.qRefs = qRefs;
+        sr.clk = m_clk;
+        m.clk = m_clk;
+        m_deferred.push_back({q, qRefs, d, en, m_clk, width, m_negedge});
+        return true;
+    }
+
     // Emit the block's final values as registers / latches / assigns
     void finishBlock(Env& env) {
         foldPending(env, nullptr);
@@ -2393,7 +2436,7 @@ private:
                         if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
                         SMem::SyncRead& sr = m.sync[port.second];
                         if (!sr.used) {
-                            const std::string raw = key + "__rd";
+                            const std::string raw = sanitizeName(key) + "__rd";
                             declWire(raw, width);
                             sr.used = true;
                             sr.en = en;
@@ -2416,25 +2459,25 @@ private:
                         }
                     }
                 }
+                // `if (re) q <= {m1[a], m0[a]};`: a register per part, so that each
+                // memory read in it can be its memory's synchronous read port
+                const auto cit = d.isIdent ? m_concats.find(d.text) : m_concats.end();
+                if (!useRst && cit != m_concats.end() && key.find('[') == std::string::npos
+                    && std::any_of(cit->second.begin(), cit->second.end(),
+                                   [&](const SExpr& p) { return m_readPorts.count(p.text); })) {
+                    int lo = width;
+                    for (const SExpr& part : cit->second) {
+                        lo -= part.width;
+                        const std::string sub = key + "[" + std::to_string(lo) + "+:"
+                                                + std::to_string(part.width) + "]";
+                        if (!absorbSyncRead(sub, keyRefs(sub), part, en, enPath, part.width))
+                            genDff(sub, keyRefs(sub), part, en, part.width, 0, false);
+                    }
+                    continue;
+                }
                 // `if (re) q <= mem[a];` with no reset -> a synchronous read
                 // port whose output register is the BRAM's own
-                const auto rp = d.isIdent ? m_readPorts.find(d.text) : m_readPorts.end();
-                if (!useRst && rp != m_readPorts.end()) {
-                    SMem& m = m_mems.at(rp->second.first);
-                    if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
-                    SMem::SyncRead& sr = m.sync[rp->second.second];
-                    if (!sr.used) {
-                        sr.used = true;
-                        sr.en = en;
-                        sr.path = enPath;
-                        sr.q = key;
-                        sr.qRefs = qRefs;
-                        sr.clk = m_clk;
-                        m.clk = m_clk;
-                        m_deferred.push_back({key, qRefs, d, en, m_clk, width, m_negedge});
-                        continue;
-                    }
-                }
+                if (!useRst && absorbSyncRead(key, qRefs, d, en, enPath, width)) continue;
                 genDff(key, qRefs, d, en, width, resetVal, useRst, useOwnRst ? &ownRst : nullptr);
             } else if (m_latch || m_comb) {
                 std::map<std::string, HoldSplit> memo;
@@ -4658,11 +4701,13 @@ private:
             flattenConcat(cp, parts);
             std::string text = "{";
             std::vector<std::string> refs;
+            std::vector<SExpr> partVals;
             bool allConst = true;
             uint64_t val = 0;
             int total = 0;
             for (size_t i = 0; i < parts.size(); ++i) {
                 const SExpr p = materialize(lowerExpr(parts[i], env));
+                partVals.push_back(p);
                 if (i) text += ", ";
                 text += p.text;
                 addRefs(refs, p.refs);
@@ -4681,6 +4726,7 @@ private:
             e.refs = refs;
             const SExpr w = newWire(width);
             addAssign(w.text, e);
+            m_concats.emplace(w.text, std::move(partVals));
             return w;
         }
         if (AstReplicate* const rp = VN_CAST(nodep, Replicate)) {
