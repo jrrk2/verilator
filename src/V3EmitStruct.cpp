@@ -2413,7 +2413,7 @@ private:
                         if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
                         SMem::SyncRead& sr = m.sync[port.second];
                         if (!sr.used) {
-                            const std::string raw = key + "__rd";
+                            const std::string raw = sanitizeName(key) + "__rd";
                             declWire(raw, width);
                             sr.used = true;
                             sr.en = en;
