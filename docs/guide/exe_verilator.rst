@@ -1580,6 +1580,21 @@ Summary:
    files exchanged with ABC (next to the output file) instead of deleting
    them when the mapping is done.
 
+.. option:: --map-only-keep-unread
+
+   With :vlopt:`--map-only-output`, keep logic that nothing reads.  By
+   default, register bits, carry chains and memories whose values reach no
+   top output, DSP48E1 or black box are removed before mapping, and then
+   every LUT, flip-flop, latch, MUXF7/MUXF8, CARRY4 and distributed RAM
+   cell of the mapped netlist that no kept cell reads, as nextpnr's packer
+   would remove them (``Removed N cells nothing reads``).  Cells that are
+   not plain logic (IO and clock buffers, clock managers, block RAMs,
+   DSP48E1s) are kept, as is a cell with a ``KEEP`` or ``DONT_TOUCH``
+   attribute.  Every netlist written (JSON, EDIF, Verilog), the cell counts
+   and the timing estimate are of what is left; with
+   :vlopt:`--struct-only-report` the removals are reported as
+   ``map-unread`` and ``map-sweep``.
+
 .. option:: --map-only-max-fanout <value>
 
    With :vlopt:`--map-only-output`, the most loads a LUT output may drive

@@ -1691,6 +1691,7 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     DECL_OPTION("-map-only-timing-margin", CbVal,
                 [this](const char* valp) { m_mapOnlyTimingMargin = std::atof(valp); });
     DECL_OPTION("-map-only-keep-sum-chains", OnOff, &m_mapOnlyKeepSumChains);
+    DECL_OPTION("-map-only-keep-unread", OnOff, &m_mapOnlyKeepUnread);
     DECL_OPTION("-map-only-whole-program", OnOff, &m_mapOnlyWholeProgram);
     DECL_OPTION("-map-only-partition-min", Set, &m_mapOnlyPartitionMin);
     DECL_OPTION("-struct-only-blackbox", CbVal,

@@ -1304,6 +1304,7 @@ class Mapper final {
     std::vector<std::string> m_poNet;  // PO index -> net json
     std::ostringstream m_cells;  // the mapped cells, as JSON text
     int m_ncells = 0;  // number of cells emitted
+    int m_ncommitted = 0;  // of them, those written (the rest nothing reads: sweepUnread)
     std::unordered_map<std::string, int> m_counts;
     std::vector<std::string> m_warnings;  // warnings collected while mapping, printed at the end
     // --map-only-meminit: one JSON object per memory (see writeMemInit), collected as the memories
@@ -1423,6 +1424,14 @@ public:
                 std::cerr << "%Info: map-regs: " << merged << " equivalent flip-flops merged, "
                           << absorbed << " flip-flops absorbed into DSP48E1 M/P registers, "
                           << inputs << " into A/B registers\n";
+        }
+        if (!v3Global.opt.mapOnlyKeepUnread()) {
+            int chains = 0, memories = 0;
+            const int bits = dropUnreadLogic(chains, memories);
+            if ((bits || chains || memories) && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-unread: " << bits << " register bits, " << chains
+                          << " carry chains and " << memories
+                          << " memories nothing reads removed\n";
         }
         buildPOs();
         if (!v3Global.opt.mapOnlyKeepPriorityChains()) {
@@ -1648,6 +1657,8 @@ private:
         m_cells.str("");
         m_cells.clear();
         m_ncells = 0;
+        m_ncommitted = 0;
+        m_pending.clear();
         m_counts.clear();
         m_recs.clear();
         m_portRecs.clear();
@@ -2551,6 +2562,118 @@ private:
             if (!now) break;
         }
         return merged;
+    }
+    // Register bits, carry chains and memories nothing reads: a register whose readers were
+    // optimised away, or one that feeds only a submodule output its parent leaves open
+    // (V3EmitStruct's dead-cell elimination is per module, and keeps every module output and
+    // memory).  Liveness goes back from what is kept regardless -- the top outputs and the
+    // pins of DSP48E1s and black boxes, as nextpnr keeps every cell that is not plain logic --
+    // through the gates, from a register bit's Q to its D, enable, reset and clock, from a
+    // chain's sum or carry to its propagate, generate and carry-in bits, and from a memory's
+    // read data to all its pins.  The rest never reaches abc.  Returns the register bits
+    // removed; `chains` and `memories` the carry chains and memories.
+    int dropUnreadLogic(int& chains, int& memories) {
+        // Q var -> (register, bit)s
+        std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> regOf;
+        for (size_t ri = 0; ri < m_d.regs.size(); ++ri)
+            for (size_t b = 0; b < m_d.regs[ri].q.size(); ++b)
+                regOf[m_aig.resolve(m_d.regs[ri].q[b]) >> 1].emplace_back(ri, b);
+        std::unordered_map<int, size_t> chainOf;  // sum or carry var -> chain
+        for (size_t ci = 0; ci < m_aig.m_chains.size(); ++ci) {
+            const AigB::Chain& ch = m_aig.m_chains[ci];
+            for (const int l : ch.o) chainOf.emplace(m_aig.resolve(l) >> 1, ci);
+            if (ch.co >= 0) chainOf.emplace(m_aig.resolve(ch.co) >> 1, ci);
+        }
+        std::unordered_map<int, size_t> memOf;  // read data var -> memory
+        for (size_t ci = 0; ci < m_d.cells2.size(); ++ci) {
+            if (m_d.cells2[ci].type.rfind("memory_", 0) != 0) continue;
+            for (const auto& pin : m_d.cells2[ci].outs)
+                for (const int l : pin.second) memOf.emplace(m_aig.resolve(l) >> 1, ci);
+        }
+        std::vector<bool> memLive(m_d.cells2.size(), false);
+        std::vector<std::vector<bool>> regLive(m_d.regs.size());
+        for (size_t ri = 0; ri < m_d.regs.size(); ++ri)
+            regLive[ri].assign(m_d.regs[ri].q.size(), false);
+        std::vector<bool> chainLive(m_aig.m_chains.size(), false);
+        std::vector<bool> seen(m_aig.nvars(), false);
+        std::vector<int> work;
+        const auto reach = [&](int lit) {
+            const int v = m_aig.resolve(lit) >> 1;
+            if (v && !seen[v]) {
+                seen[v] = true;
+                work.push_back(v);
+            }
+        };
+        for (const auto& kv : m_d.outputs)
+            for (const int l : kv.second) reach(l);
+        for (const Design::Cell& c : m_d.cells2)
+            if (c.type.rfind("memory_", 0) != 0)
+                for (const auto& pin : c.ins)
+                    for (const int l : pin.second) reach(l);
+        for (const AigB::Dsp& d : m_aig.m_dsps) {
+            for (const Vec* const vp : {&d.a, &d.b, &d.c})
+                for (const int l : *vp) reach(l);
+            for (const int l : {d.clk, d.cep, d.rstp, d.cem, d.rstm, d.cea1, d.cea2, d.rsta,
+                                d.ceb1, d.ceb2, d.rstb, d.carryIn})
+                reach(l);
+        }
+        while (!work.empty()) {
+            const int v = work.back();
+            work.pop_back();
+            if (!m_aig.isPlaceholder(v)) {
+                // a gate built before an input was bound to 0 is 0, and reads neither input
+                const int f0 = m_aig.fanin(v).first, f1 = m_aig.fanin(v).second;
+                if (m_aig.resolve(f0) == 0 || m_aig.resolve(f1) == 0) continue;
+                reach(f0);
+                reach(f1);
+                continue;
+            }
+            const auto rit = regOf.find(v);
+            if (rit != regOf.end()) {
+                for (const auto& rb : rit->second) {
+                    const Design::Reg& r = m_d.regs[rb.first];
+                    regLive[rb.first][rb.second] = true;
+                    reach(r.d[rb.second]);
+                    reach(r.en);
+                    reach(r.rst);
+                    reach(r.clk);
+                }
+            }
+            const auto cit = chainOf.find(v);
+            if (cit != chainOf.end() && !chainLive[cit->second]) {
+                const AigB::Chain& ch = m_aig.m_chains[cit->second];
+                chainLive[cit->second] = true;
+                for (const int l : ch.s) reach(l);
+                for (const int l : ch.di) reach(l);
+                reach(ch.cyinit);
+            }
+            const auto mit = memOf.find(v);
+            if (mit != memOf.end() && !memLive[mit->second]) {
+                memLive[mit->second] = true;
+                for (const auto& pin : m_d.cells2[mit->second].ins)
+                    for (const int l : pin.second) reach(l);
+            }
+        }
+        int bits = 0;
+        for (size_t ri = 0; ri < m_d.regs.size(); ++ri) {
+            const std::vector<bool>& live = regLive[ri];
+            const int dead = static_cast<int>(std::count(live.begin(), live.end(), false));
+            if (dead) keepRegBits(m_d.regs[ri], live);
+            bits += dead;
+        }
+        dropEmptyRegs();
+        std::vector<AigB::Chain> kept;
+        for (size_t ci = 0; ci < m_aig.m_chains.size(); ++ci)
+            if (chainLive[ci]) kept.push_back(std::move(m_aig.m_chains[ci]));
+        chains = static_cast<int>(m_aig.m_chains.size() - kept.size());
+        m_aig.m_chains = std::move(kept);
+        std::vector<Design::Cell> cells;
+        for (size_t ci = 0; ci < m_d.cells2.size(); ++ci)
+            if (memLive[ci] || m_d.cells2[ci].type.rfind("memory_", 0) != 0)
+                cells.push_back(std::move(m_d.cells2[ci]));
+        memories = static_cast<int>(m_d.cells2.size() - cells.size());
+        m_d.cells2 = std::move(cells);
+        return bits;
     }
     // --map-only-dsp-cascade: the last addition of a cascaded multiply.
     //
@@ -3896,14 +4019,91 @@ private:
         if (!cur.empty()) out.push_back(cur);
         return out;
     }
+    // A cell of the emission, held until the netlist is complete (sweepUnread)
+    struct Pending final {
+        std::string type, name, path, leaf;
+        std::vector<std::pair<std::string, std::string>> params, ins, outs, attrs;
+    };
+    std::vector<Pending> m_pending;
     void cell(const std::string& type, const std::string& name,
               const std::vector<std::pair<std::string, std::string>>& params,
               const std::vector<std::pair<std::string, std::string>>& ins,
               const std::vector<std::pair<std::string, std::string>>& outs,
               const std::vector<std::pair<std::string, std::string>>& attrs = {}) {
+        m_pending.push_back({type, name, m_curPath, m_curLeaf, params, ins, outs, attrs});
+        m_curLeaf.clear();
+        ++m_ncells;
+    }
+    // Logic nothing reads, as nextpnr's packer removes it (sweep_unread_logic): a cell is live
+    // if it is not plain logic (IO and clock buffers, MMCMs, block RAMs, DSP48E1s), has a KEEP
+    // or DONT_TOUCH attribute or drives a top output, or if a live cell reads it.  A closure
+    // from those, so a loop of logic that only reads itself goes too.  Then every cell left
+    // goes into the netlist.
+    void sweepUnread() {
+        static const std::set<std::string> plain
+            = {"LUT1",   "LUT2",   "LUT3",     "LUT4",     "LUT5",     "LUT6",    "FDRE",
+               "FDSE",   "FDCE",   "FDPE",     "FDRE_1",   "FDSE_1",   "FDCE_1",  "FDPE_1",
+               "LDCE",   "LDPE",   "MUXF7",    "MUXF8",    "CARRY4",   "MUXCY",   "XORCY",
+               "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D"};
+        std::vector<bool> live(m_pending.size(), v3Global.opt.mapOnlyKeepUnread());
+        std::unordered_map<std::string, size_t> driver;  // net -> cell
+        std::vector<size_t> work;
+        for (size_t i = 0; i < m_pending.size(); ++i) {
+            const Pending& c = m_pending[i];
+            for (const auto& p : c.outs)
+                for (const std::string& n : splitBits(p.second))
+                    if (!n.empty() && n[0] != '"') driver.emplace(n, i);
+            bool kept = !plain.count(c.type);
+            for (const auto& a : c.attrs)
+                kept |= a.first == "KEEP" || a.first == "DONT_TOUCH";
+            if (kept && !live[i]) {
+                live[i] = true;
+                work.push_back(i);
+            }
+        }
+        const auto reach = [&](const std::string& n) {
+            const auto it = driver.find(n);
+            if (it != driver.end() && !live[it->second]) {
+                live[it->second] = true;
+                work.push_back(it->second);
+            }
+        };
+        for (const PortRec& pr : m_portRecs)
+            if (pr.dir != "input")
+                for (const std::string& n : pr.bits) reach(n);
+        while (!work.empty()) {
+            const Pending& c = m_pending[work.back()];
+            work.pop_back();
+            for (const auto& p : c.ins)
+                for (const std::string& n : splitBits(p.second)) reach(n);
+        }
+        std::map<std::string, int> removed;
+        int nRemoved = 0;
+        for (size_t i = 0; i < m_pending.size(); ++i) {
+            if (live[i]) {
+                commitCell(m_pending[i]);
+            } else {
+                UINFO(5, "map-sweep: " << m_pending[i].type << " " << m_pending[i].name);
+                ++removed[m_pending[i].type];
+                ++nRemoved;
+            }
+        }
+        m_pending.clear();
+        if (nRemoved && v3Global.opt.structOnlyReport()) {
+            std::cerr << "%Info: map-sweep: removed " << nRemoved << " cells nothing reads:";
+            for (const auto& kv : removed) std::cerr << " " << kv.second << " " << kv.first;
+            std::cerr << "\n";
+        }
+    }
+    void commitCell(const Pending& c) {
+        const std::string& type = c.type;
+        const std::string& name = c.name;
+        const auto& params = c.params;
+        const auto& ins = c.ins;
+        const auto& outs = c.outs;
+        const auto& attrs = c.attrs;
         if (m_record) {
-            CellRec r{type, name, m_curPath, m_curLeaf, params, {}};
-            m_curLeaf.clear();
+            CellRec r{type, name, c.path, c.leaf, params, {}};
             for (const auto& p : ins) r.conns.push_back({p.first, false, splitBits(p.second)});
             for (const auto& p : outs) r.conns.push_back({p.first, true, splitBits(p.second)});
             m_recs.push_back(std::move(r));
@@ -3930,8 +4130,7 @@ private:
                     m_regQ.emplace_back(bits[0], name);
             }
         }
-        if (m_ncells) m_cells << ",\n";
-        ++m_ncells;
+        if (m_ncommitted++) m_cells << ",\n";
         ++m_counts[type];
         m_cells << "    \"" << name << "\": {\"hide_name\": 0, \"type\": \"" << type
                 << "\", \"parameters\": {";
@@ -4944,6 +5143,7 @@ private:
             ++oi;
             port(kv.first, inout ? "inout" : "output", nets);
         }
+        sweepUnread();
         // Named nets whose bits are all fabric sources (PIs: inputs, register
         // Qs, cell outputs) or constants keep their names, for debugging and
         // for nextpnr reports; nets with no driver at all are reported.
@@ -4978,6 +5178,13 @@ private:
                 const int r = m_aig.resolve(kv.second.bits[b]);
                 if (r > 1 && m_flippedVar.count(r >> 1)) inv[b] = anyInv = true;
             }
+            // a net no cell drives any more (sweepUnread) is named by none of its bits
+            const auto named = [&](size_t b) {
+                return !nets[b].empty() && nets[b][0] != '"' && m_drivenNets.count(nets[b]);
+            };
+            bool anyDead = false;
+            for (size_t b = 0; b < nets.size(); ++b)
+                anyDead |= !nets[b].empty() && nets[b][0] != '"' && !named(b);
             const auto bitName = [&](const std::string& base, size_t b) {
                 return (nets.size() == 1 && !anyInv
                             ? base
@@ -4985,17 +5192,16 @@ private:
                        + (inv[b] ? "_n" : "");
             };
             for (size_t b = 0; b < nets.size(); ++b) {
-                if (!nets[b].empty() && nets[b][0] != '"')
-                    m_netName.emplace(nets[b], bitName(kv.first, b));
+                if (named(b)) m_netName.emplace(nets[b], bitName(kv.first, b));
             }
-            if (!anyInv) {
+            if (!anyInv && !anyDead) {
                 netnames << ",\n    \"" << kv.first << "\": {\"hide_name\": 0"
                          << (kv.second.lsb != 0 ? ", \"offset\": " + std::to_string(kv.second.lsb)
                                                 : std::string())
                          << ", \"bits\": " << bitsJson(nets) << ", \"attributes\": {}}";
             } else {
                 for (size_t b = 0; b < nets.size(); ++b) {
-                    if (nets[b].empty() || nets[b][0] == '"') continue;
+                    if (!named(b)) continue;
                     netnames << ",\n    \"" << bitName(kv.first, b)
                              << "\": {\"hide_name\": 0, \"bits\": [" << nets[b]
                              << "], \"attributes\": {}}";
@@ -5006,7 +5212,7 @@ private:
                 const std::string leaf = leafOf(kv.first, lo);
                 const std::string path = pathOf(kv.first);
                 for (size_t b = 0; b < nets.size(); ++b) {
-                    if (nets[b].empty() || nets[b][0] == '"') continue;
+                    if (!named(b)) continue;
                     m_netNames.emplace(std::make_pair(path, nets[b]), bitName(leaf, b));
                 }
             }
