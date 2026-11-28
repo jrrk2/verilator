@@ -170,6 +170,9 @@ public:
         if (isTrue(s)) return a1;
         if (isFalse(s)) return a0;
         if (a0 == a1) return a0;
+        // A constant case is one gate, so a chain of them is one gate per case (balanceChains)
+        if (isConst(a1)) return isTrue(a1) ? OR(s, a0) : AND(s ^ 1, a0);
+        if (isConst(a0)) return isTrue(a0) ? OR(s ^ 1, a1) : AND(s, a1);
         return OR(AND(s, a1), AND(s ^ 1, a0));
     }
     // ---- word level (same as the CNF backend) ----
@@ -635,6 +638,135 @@ public:
         m_chains = std::move(kept);
         m_chainHash.clear();
         return trees;
+    }
+    // A priority select -- if (x[i]) n = i in a loop, nested ?: -- elaborates
+    // to a chain of ANDs, each gating the one below with a side input, one per
+    // case.  The chain mixes ANDs and ORs, so abc's balancing (of AND
+    // supergates) and its depth-oriented mapping keep it linear.  Each gate,
+    // complemented or not, is a function of the one below, w -> w & s or
+    // w -> w | ~s, and so is any series of them, w -> (w & a) | b, as
+    // generate and propagate compose in carry lookahead: composed as a
+    // balanced tree, about 2 log2(n) gates deep.
+    struct Step final {
+        int a, b;  // w -> (w & a) | b
+    };
+    Step compose(const Step& outer, const Step& inner) {
+        // (inner.b & outer.a) | outer.b is inner.b | outer.b where outer.a = ~outer.b:
+        // a series of ORs stays one OR tree, and every a of a priority select is
+        // the one "no case below is taken" whichever data it selects
+        const int b = outer.a == (outer.b ^ 1) ? inner.b : AND(inner.b, outer.a);
+        return {AND(inner.a, outer.a), OR(b, outer.b)};
+    }
+    Step composeRange(const std::vector<Step>& steps, size_t lo, size_t hi) {
+        if (hi - lo == 1) return steps[lo];
+        const size_t mid = (lo + hi) / 2;
+        return compose(composeRange(steps, lo, mid), composeRange(steps, mid, hi));
+    }
+    // Every chain, a path of single-fanout ANDs followed through the deeper
+    // fanin, is rebuilt where the tree is shallower, its top gate rewritten in
+    // place.  roots: every literal the design reads.  Returns the chains
+    // rebuilt.
+    int balanceChains(const Vec& roots) {
+        const size_t nOld = m_fan.size();
+        // The live gates in topological order, with their fanout and depth
+        std::vector<int> refs(nOld, 0), level(nOld, 0), order;
+        std::vector<char> state(nOld, 0);  // 1 visiting, 2 done
+        std::vector<int> stack;
+        for (const int l : roots) {
+            stack.push_back(resolve(l) >> 1);
+            ++refs[stack.back()];
+        }
+        while (!stack.empty()) {
+            const int v = stack.back();
+            if (!v || isPlaceholder(v) || state[v] == 2) {
+                stack.pop_back();
+                continue;
+            }
+            const int a = resolve(m_fan[v].first) >> 1, b = resolve(m_fan[v].second) >> 1;
+            if (!state[v]) {
+                state[v] = 1;
+                for (const int f : {a, b}) {
+                    ++refs[f];
+                    stack.push_back(f);
+                }
+                continue;
+            }
+            stack.pop_back();
+            state[v] = 2;
+            level[v] = 1 + std::max(level[a], level[b]);
+            order.push_back(v);
+        }
+        // The depth of a gate the rebuilt logic reuses or adds.  Every gate
+        // above a chain's top is deeper than it, so the tree is accepted only
+        // if it contains no such gate, nor the top itself.
+        std::unordered_map<int, int> memo;
+        const auto knownLevel = [&](int v) {
+            if (!v || isPlaceholder(v)) return 0;
+            if (static_cast<size_t>(v) < nOld && state[v] == 2) return level[v];
+            const auto it = memo.find(v);
+            return it == memo.end() ? -1 : it->second;
+        };
+        const auto levelOf = [&](int v) {
+            stack.assign(1, v);
+            while (!stack.empty()) {
+                const int u = stack.back();
+                if (knownLevel(u) >= 0) {
+                    stack.pop_back();
+                    continue;
+                }
+                const int a = resolve(m_fan[u].first) >> 1, b = resolve(m_fan[u].second) >> 1;
+                const int la = knownLevel(a), lb = knownLevel(b);
+                if (la >= 0 && lb >= 0) {
+                    memo[u] = 1 + std::max(la, lb);
+                    stack.pop_back();
+                }
+                if (la < 0) stack.push_back(a);
+                if (lb < 0) stack.push_back(b);
+            }
+            return knownLevel(v);
+        };
+        std::vector<char> inChain(nOld, 0);
+        const int scope = m_scope;
+        int rebuilt = 0;
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {  // tops before what they read
+            const int top = *it;
+            if (inChain[top]) continue;
+            std::vector<std::pair<int, int>> gates;  // side input, link complemented
+            int below;
+            int u = top;
+            while (true) {
+                int side = resolve(m_fan[u].first), link = resolve(m_fan[u].second);
+                if (level[side >> 1] > level[link >> 1]) std::swap(side, link);
+                gates.emplace_back(side, link & 1);
+                below = link;
+                u = link >> 1;
+                if (!u || isPlaceholder(u) || refs[u] != 1) break;
+                inChain[u] = 1;
+            }
+            if (gates.size() < 3) continue;  // two gates are no deeper than their tree
+            // Each gate as a step on w, the gate below or below's variable,
+            // complemented where that makes the step an AND or an OR (sense)
+            std::vector<Step> steps(gates.size());
+            bool sense = false;
+            for (size_t j = gates.size(); j--;) {
+                const int s = gates[j].first;
+                sense = sense != static_cast<bool>(gates[j].second);
+                steps[j] = {s, sense ? s ^ 1 : 0};  // ~(s & ~w) = w | ~s
+            }
+            setScope(scopeOf(top));
+            const Step f = composeRange(steps, 0, steps.size());
+            // top ^ sense = (z & a) | b = (z | b) & (a | b), z below's variable
+            const int z = below & ~1;
+            const int x = sense ? OR(z ^ 1, f.a ^ 1) : OR(z, f.b);
+            const int y = sense ? f.b ^ 1 : OR(f.a, f.b);
+            if (isConst(x) || isConst(y) || (x >> 1) == (y >> 1)) continue;
+            memo.clear();
+            if (1 + std::max(levelOf(x >> 1), levelOf(y >> 1)) >= level[top]) continue;
+            m_fan[top] = {std::min(x, y), std::max(x, y)};
+            ++rebuilt;
+        }
+        setScope(scope);
+        return rebuilt;
     }
     static bool allConst(const Vec& v) {
         for (const int l : v)
@@ -1287,6 +1419,12 @@ public:
                           << inputs << " into A/B registers\n";
         }
         buildPOs();
+        if (!v3Global.opt.mapOnlyKeepPriorityChains()) {
+            const int chains = m_aig.balanceChains(m_po);
+            if (chains && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-chains: " << chains
+                          << " chains of gates rebuilt as balanced trees\n";
+        }
         const std::string base = filename.empty() ? v3Global.opt.mapOnlyEdif() : filename;
         const std::string aig = base + ".aig";
         const std::string blif = base + ".blif";
