@@ -1591,7 +1591,8 @@ Summary:
 
    With :vlopt:`--map-only-output`, put no IBUF, OBUF or BUFG cells on the
    top module's ports: the top is a block to be instantiated in another
-   netlist, not the chip.
+   netlist, not the chip, and its ports need no package pins in the
+   constraints file.
 
 .. option:: --map-only-no-wide-lut
 

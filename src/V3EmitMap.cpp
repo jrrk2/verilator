@@ -4829,9 +4829,9 @@ private:
         //    reads is an error wherever it is: the netlist would give a place and route tool an
         //    input to tie off as it pleases, and a bitstream that does something else than the
         //    design.
-        // 2. With a constraints file (--map-only-sdc, or --map-only-pins for the pins alone):
-        //    every port bit of this netlist has a pin, and
-        //    every pin assignment names a port bit of this netlist, as this netlist names it.
+        // 2. With a constraints file (--map-only-sdc, or --map-only-pins for the pins alone) and
+        //    pads on the ports (no --map-only-no-iobuf): every port bit of this netlist has a pin,
+        //    and every pin assignment names a port bit of this netlist, as this netlist names it.
         //    A one-bit vector `output [0:0] cs_n` is the scalar cs_n here, so a constraint on
         //    cs_n[0] assigns nothing and place and route puts the pad where it likes; nextpnr
         //    says nothing of either.
@@ -4853,7 +4853,7 @@ private:
             // A constraints file with no pin assignment at all is not let off: a design with
             // ports and no pins can only be one that talks through JTAG alone, and then it has
             // no ports to check.
-            if (!m_pinFile.empty()) {
+            if (!m_pinFile.empty() && !v3Global.opt.mapOnlyNoIobuf()) {
                 std::set<std::string> bits;
                 for (const PortRec& pr : m_portRecs) {
                     if (pr.bits.size() == 1) {
