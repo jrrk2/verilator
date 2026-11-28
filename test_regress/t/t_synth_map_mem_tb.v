@@ -77,22 +77,29 @@ module tb;
   reg [3:0] be = 0;
   reg [10:0] wa = 0, ra = 0;
   reg [31:0] wd = 0;
-  wire [31:0] idle_q, live_q, cat_q;
+  wire [31:0] idle_q, live_q, cat_q, deep_q, deep_wq;
   t dut(.clk(clk), .we(we), .re(re), .be(be), .wa(wa), .ra(ra), .wd(wd), .idle_q(idle_q),
-        .live_q(live_q), .cat_q(cat_q));
+        .live_q(live_q), .cat_q(cat_q), .deep_q(deep_q), .deep_wq(deep_wq));
   // the behaviour, from memories that start 0 as the block RAMs do
   reg [31:0] fifo[1024];
   reg [31:0] cat[512];
-  reg [31:0] live_e = 0, cat_e = 0;
+  reg [31:0] deep[2048];
+  reg [31:0] live_e = 0, cat_e = 0, deep_e = 0, deep_we = 0;
   initial begin
     for (int i = 0; i < 1024; ++i) fifo[i] = 0;
     for (int i = 0; i < 512; ++i) cat[i] = 0;
+    for (int i = 0; i < 2048; ++i) deep[i] = 0;
   end
   always @(posedge clk) begin
     live_e <= fifo[ra[9:0]];
     if (re) cat_e <= cat[ra[8:0]];
+    deep_e <= deep[ra];
+    deep_we <= deep[wa];
     if (we && wa[9:0] != ra[9:0]) fifo[wa[9:0]] <= wd;
-    for (int b = 0; b < 4; ++b) if (we & be[b]) cat[wa[8:0]][8*b+:8] <= wd[8*b+:8];
+    for (int b = 0; b < 4; ++b) begin
+      if (we & be[b]) cat[wa[8:0]][8*b+:8] <= wd[8*b+:8];
+      if (we & be[b]) deep[wa][8*b+:8] <= wd[8*b+:8];
+    end
   end
   reg [63:0] lfsr = 64'h5aef0c8d_d70a4497;
   initial begin
@@ -105,9 +112,10 @@ module tb;
       wd = lfsr[63:32] ^ lfsr[31:0];
       #1 clk = 1;
       #1 clk = 0;
-      if (idle_q !== 0 || live_q !== live_e || cat_q !== cat_e) begin
-        $write("%%Error: step %0d: idle %h, live %h/%h, cat %h/%h\n", i, idle_q, live_q,
-               live_e, cat_q, cat_e);
+      if (idle_q !== 0 || live_q !== live_e || cat_q !== cat_e || deep_q !== deep_e
+          || deep_wq !== deep_we) begin
+        $write("%%Error: step %0d: idle %h, live %h/%h, cat %h/%h, deep %h/%h %h/%h\n", i,
+               idle_q, live_q, live_e, cat_q, cat_e, deep_q, deep_e, deep_wq, deep_we);
         $stop;
       end
     end

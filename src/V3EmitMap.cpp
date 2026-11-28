@@ -5782,7 +5782,8 @@ private:
     // V3EmitStruct splits a memory written in byte lanes (`if (wen[k])
     // mem[a][8k +: 8] <= d[8k +: 8]`) into one memory per lane, X_lane0 ..
     // X_laneN, alike but for we / wdata / rdata.  Lanes on byte boundaries
-    // go back together here, as many as fit one x36 tile (32 data bits), into
+    // go back together here, as many as fit one tile (32 data bits at x36 up to
+    // 1K words, 16 at x18 up to 2K), into
     // block RAMs with a write enable per byte (WEA[3:0]): picosoc's 256 x 32
     // memory is one RAMB36E1, not four, and a wider memory is one tile per
     // four byte lanes (a cache of 1024 x 512 bits with 64 byte enables: 16
@@ -5824,8 +5825,10 @@ private:
         if (lanes.size() < 2) return {};
         const int aw = paramOf(c0, "ADDR_WIDTH", 1);
         const int depth = paramOf(c0, "DEPTH", 1 << aw);
-        if (depth > 1024)  // x36 tiles hold 1K words; deeper lanes need a tile each anyway
-            return no(std::to_string(depth) + " words deep, over the 1024 of a 32-bit tile");
+        // the data bits of the widest tile shape holding all the words: 1K x36, 2K x18
+        const int tileBits = depth <= 1024 ? 32 : depth <= 2048 ? 16 : 0;
+        if (!tileBits)  // x9 tiles hold one byte lane: nothing to share
+            return no(std::to_string(depth) + " words deep, over the 2048 of a 16-bit tile");
         std::vector<MemPins> lp;
         std::vector<int> widths;
         bool anyImage = false;
@@ -5839,13 +5842,13 @@ private:
                 if (prm.first == "INIT_FILE" && prm.second.size() > 2) anyImage = true;
             lp.push_back(memPins(c, m_cellInPo[cj]));
         }
-        // The tiles: lanes in order, as many to a tile as fit its 32 data bits.  Every lane of
+        // The tiles: lanes in order, as many to a tile as fit its data bits.  Every lane of
         // a tile but its last must end on a byte, as WEA enables whole bytes.
         std::vector<std::pair<size_t, size_t>> tiles;  // [first lane, one past the last)
         for (size_t k = 0; k < lanes.size();) {
             size_t e = k;
             int total = 0;
-            while (e < lanes.size() && total % 8 == 0 && total + widths[e] <= 32)
+            while (e < lanes.size() && total % 8 == 0 && total + widths[e] <= tileBits)
                 total += widths[e++];
             if (e == k) return no("a lane wider than a tile");
             tiles.emplace_back(k, e);
@@ -6127,18 +6130,21 @@ private:
         }
         // Tile plan: RAMB36E1 only, in the lane widths the open flow has been
         // seen to get right on hardware: x36 (32 data bits), x9 (8) and x1.
+        // x18 (16), not yet seen on hardware, for a memory of 1025..2048 words
+        // wider than a byte: half the x9 tiles (two byte lanes in one, WEA[1:0]).
         // x2/x4 came out of an earlier nextpnr miscompiled (bytecode/fpga/
         // vc707-ethmin notes), so they are used only with
         // --map-only-bram-x2-x4: a memory of 4097..8192 words then takes x4
         // tiles and one of 8193..16384 words x2, a quarter and a half of the
         // x1 tiles it would otherwise need (and of the loads on its address).
-        // x18 / RAMB18E1 are unproven and not used.
+        // RAMB18E1 is unproven and not used.
         // Deeper memories use x1 lanes in 32K blocks with a registered block
         // select (tdp_ram32's scheme).
         int tw = 1;
         const char* prim = "RAMB36E1";
-        for (const int cand : {32, 8, 4, 2, 1}) {
+        for (const int cand : {32, 16, 8, 4, 2, 1}) {
             if ((cand == 4 || cand == 2) && !v3Global.opt.mapOnlyBramX2X4()) continue;
+            if (cand == 16 && dw <= 8) continue;  // x18 would hold no more of it than x9
             if (32768 / cand >= depth) {
                 tw = cand;
                 break;
@@ -6360,16 +6366,17 @@ private:
     }
     // Port A's write enables for the tile holding data bits [lo, lo+sw): one
     // we for the whole port, or, for a byte-lane memory, the lane's we on each
-    // byte.  In x36 mode WEA[j] enables byte j of the tile; narrower tiles
-    // hold one byte or less and use WEA[0] (all four tied alike, UG473).
+    // byte.  In x36 mode WEA[j] enables byte j of the tile, in x18 mode WEA[j % 2];
+    // narrower tiles hold one byte or less and use WEA[0] (all four tied alike, UG473).
     static std::vector<std::string> weaBits(const std::string& we,
                                             const std::vector<std::string>& weBytes, int lo,
                                             int sw, int tw, int weaW) {
         std::vector<std::string> v(weaW, we);
         if (weBytes.empty()) return v;
+        const int bytes = std::max(tw / 8, 1);
         for (int j = 0; j < weaW; ++j) {
-            const size_t byte = tw >= 32 ? lo / 8 + j : lo / 8;
-            if (tw >= 32 && 8 * j >= sw)
+            const size_t byte = lo / 8 + j % bytes;
+            if (8 * (j % bytes) >= sw)
                 v[j] = "\"0\"";
             else
                 v[j] = weBytes[std::min(byte, weBytes.size() - 1)];
