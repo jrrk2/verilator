@@ -333,6 +333,8 @@ class StructModule final {
     const AstAlways* m_alwaysp = nullptr;  // block being lowered
     std::unordered_set<std::string> m_localKeys;  // keys of inlined function locals
     std::unordered_set<std::string> m_loopIdxKeys;  // keys of this block's for loop indices
+    std::unordered_set<std::string> m_procLocalNames;  // variables declared inside procedural blocks
+    std::unordered_set<std::string> m_portElems;  // names of the elements of port arrays (arr[3])
     SExpr m_clk;
     bool m_negedge = false;
     bool m_hasRst = false;
@@ -922,6 +924,7 @@ private:
         }
         m_declNames.insert(name);
         m_varName[varp] = name;
+        if (procedural && !varp->isParam()) m_procLocalNames.insert(name);
         SDecl d;
         d.name = name;
         d.dir = procedural ? VDirection{VDirection::NONE} : varp->direction();
@@ -1005,6 +1008,7 @@ private:
             for (int i = 0; i < depth; ++i) {
                 m.regNames.push_back(name + "[" + std::to_string(lo + i) + "]");
                 m_widths[m.regNames.back()] = elemWidth;
+                m_portElems.insert(m.regNames.back());
             }
             m_mems[varp] = m;
         } else if (m_wideMem && !varp->isIO() && elemWidth > 512 && elemWidth <= 65536) {
@@ -2486,6 +2490,12 @@ private:
                     // A loop index only assigned on some paths (a loop under an if, or
                     // inside another loop) holds nothing: its uses are already unrolled
                     addAssign(key, hs.d, qRefs);
+                } else if (hs.holds && m_alwaysComb && m_procLocalNames.count(rootIdent(key))) {
+                    // A variable declared in a begin block inside the always_comb and
+                    // assigned only where that block runs is a temporary of that block:
+                    // nothing outside can read it, so the paths that skip the block hold
+                    // nothing that matters
+                    addAssign(key, hs.d, qRefs);
                 } else if (!hs.holds) {
                     if (m_latch) {
                         warnNode(m_alwaysp, "always_latch assigns " + key
@@ -3484,7 +3494,56 @@ private:
         mp[out.key] = v;
         return out;
     }
+    // `key` as a constant slice of an element of a port array: arr[3][8+:4].  A port array's
+    // elements keep the brackets of their index in their names (the array is declared as one),
+    // which the slice bookkeeping, written for plain names, does not look past.
+    bool splitPortElemSlice(const std::string& key, std::string& elem, int& lo, int& w) const {
+        const size_t p = key.rfind('[');
+        if (p == std::string::npos || p == 0 || key.find('[') == p || key.back() != ']')
+            return false;
+        char* endp = nullptr;
+        lo = static_cast<int>(std::strtol(key.c_str() + p + 1, &endp, 10));
+        if (endp == key.c_str() + p + 1 || endp[0] != '+' || endp[1] != ':') return false;
+        w = std::atoi(endp + 2);
+        elem = key.substr(0, p);
+        return w > 0 && lo >= 0 && m_portElems.count(elem);
+    }
     void setKey(const SLVal& lv, const SExpr& rhs, bool blocking, Env& env) {
+        {
+            // A slice of a port array's element is written into the element's whole value, so
+            // that it lands on top of an earlier write of the element in the same block
+            // (info[i] = '0; info[i].count = n;) instead of beside it as a second driver.
+            std::string elem;
+            int lo, w;
+            // Only then: fields of one element may also be driven from several places (some
+            // registered in a clocked block, others by continuous assignments), and those
+            // stay the separate slices they are.
+            const bool inCurE = blocking || !m_seq;
+            if (splitPortElemSlice(lv.key, elem, lo, w)
+                && (env.next.count(elem) || (inCurE && env.cur.count(elem)))) {
+                const int ew = widthOf(elem);
+                if (lo + w <= ew) {
+                    const SExpr whole = materialize(readKey(elem, env, blocking || !m_seq));
+                    const SExpr part = materialize(rhs);
+                    SExpr merged;
+                    merged.width = ew;
+                    merged.text = "{";
+                    if (lo + w < ew) merged.text += sliceOf(whole, lo + w, ew - lo - w).text + ", ";
+                    merged.text += part.text;
+                    if (lo > 0) merged.text += ", " + sliceOf(whole, 0, lo).text;
+                    merged.text += "}";
+                    merged.refs = whole.refs;
+                    addRefs(merged.refs, part.refs);
+                    SLVal e;
+                    e.ok = true;
+                    e.key = elem;
+                    e.text = elem;
+                    e.width = ew;
+                    setKey(e, materialize(merged), blocking, env);
+                    return;
+                }
+            }
+        }
         {
             std::string base;
             int lo, w;
@@ -3506,6 +3565,17 @@ private:
                     return;
                 }
             }
+        }
+        if (m_portElems.count(lv.key)) {
+            // the whole of a port array's element: over any slices of it written before
+            const std::string pfx = lv.key + "[";
+            auto erasePfx = [&](std::map<std::string, SExpr>& mp) {
+                for (auto it = mp.lower_bound(pfx);
+                     it != mp.end() && it->first.compare(0, pfx.size(), pfx) == 0;)
+                    it = mp.erase(it);
+            };
+            erasePfx(env.next);
+            if (blocking || !m_seq) erasePfx(env.cur);
         }
         if (lv.key.find('[') == std::string::npos) {
             m_blockWrites[lv.key].emplace_back(0, lv.width > 0 ? lv.width : widthOfKey(lv.key));
@@ -3538,6 +3608,15 @@ private:
         {
             const auto it = mp.find(key);
             if (it != mp.end()) return withSlices(it->second);
+        }
+        {
+            // a slice of a port array's element this block has written: of that value
+            std::string elem;
+            int lo, w;
+            if (splitPortElemSlice(key, elem, lo, w)) {
+                const auto wit = mp.find(elem);
+                if (wit != mp.end()) return sliceOf(wit->second, lo, w);
+            }
         }
         {
             std::string base;
@@ -3718,7 +3797,8 @@ private:
             const bool onSlice = splitSliceKey(base.key, sliceBase, sliceLo, sliceW);
             const auto slots = exprRange(sp->lsbp(), env);
             const long long step = std::max<long long>(1, exprStep(sp->lsbp(), env));
-            if ((base.key.find('[') == std::string::npos || onSlice) && base.width > 0 && w > 0
+            if ((base.key.find('[') == std::string::npos || onSlice || m_portElems.count(base.key))
+                && base.width > 0 && w > 0
                 && (std::min<long long>(slots.second, base.width - 1) - slots.first) / step
                        < MAX_SLICE_SLOTS) {
                 // vector[idx +: w] = v  ->  one conditional write per place idx can put it
@@ -4156,13 +4236,24 @@ private:
                             << constText(f.overlap, width) << " matches more than one item"
                             << " (IEEE 1800-2023 12.5.3)");
         }
-        if (claimsFull && !hasDefault && f.full == CaseProp::NO) {
+        // --struct-only-full-case: a unique/priority case that names fewer values than its
+        // selector can hold is the designer's claim that the others never occur (a 5-bit
+        // counter that stops at 17), which is how vendor tools read the keyword; without
+        // the option it is an error, since the netlist would then need a latch
+        const bool trustKeyword = claimsFull && !hasDefault && f.full == CaseProp::NO
+                                  && v3Global.opt.structOnlyFullCase();
+        if (trustKeyword) {
+            warnNode(cp, "'" + kw + " case' is not full (selector value "
+                             + constText(f.unmatched, width)
+                             + " matches no item); taken as never occurring"
+                               " (--struct-only-full-case)");
+        } else if (claimsFull && !hasDefault && f.full == CaseProp::NO) {
             cp->v3error("'" << kw << " case' is not full: selector value "
                             << constText(f.unmatched, width)
                             << " matches no item and there is no default"
                             << " (IEEE 1800-2023 12.5.3)");
         }
-        full = f.full == CaseProp::YES;
+        full = f.full == CaseProp::YES || trustKeyword;
         parallel = f.parallel == CaseProp::YES;
         if (cp->fullPragma() || cp->parallelPragma()) {
             if (v3Global.opt.structOnlyFullCase()) {
