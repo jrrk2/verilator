@@ -3340,7 +3340,9 @@ private:
                     next = genMux(hit.first->second, next,
                                   piece == w ? value : sliceOf(value, k * piece, piece), piece);
                 }
-                if (reached) setKey(e, next, blocking, env);
+                // as any write of that piece: over the slices that hold it already, however
+                // they are cut (x.f = a under one index, then x[i].f = b under a variable one)
+                if (reached) assignTo(e, next, blocking, env);
             }
             return;
         }
@@ -3637,8 +3639,9 @@ private:
             int lo, w;
             if (splitSliceKey(key, base, lo, w)) {
                 const auto wit = mp.find(base);
-                if (wit != mp.end()) return sliceOf(wit->second, lo, w);
-                // inside, or across, slices of another cut: never the net, which those bits drive
+                // inside, or across, slices of another cut: of them, which are newer than a
+                // value of the whole variable (x = q; x[9 +: 17] = a; then x[12] is a's bit),
+                // and never the net, which those bits drive
                 std::vector<std::pair<int, int>> iv;
                 sliceIntervals(mp, base, iv);
                 for (const auto& e : iv) {
@@ -3650,11 +3653,17 @@ private:
                 }
                 for (const auto& e : iv) {
                     if (e.first < lo + w && lo < e.first + e.second) {
-                        SExpr whole = identExpr(base, widthOfKey(base));
-                        whole.refs = {rootIdent(base)};
+                        SExpr whole;
+                        if (wit != mp.end()) {
+                            whole = materialize(wit->second);
+                        } else {
+                            whole = identExpr(base, widthOfKey(base));
+                            whole.refs = {rootIdent(base)};
+                        }
                         return sliceOf(assembleFromMap(base, whole, mp), lo, w);
                     }
                 }
+                if (wit != mp.end()) return sliceOf(wit->second, lo, w);
             }
         }
         SExpr e = identExpr(key, widthOfKey(key));
@@ -4033,6 +4042,9 @@ private:
         for (const std::string& key : keys) {
             const bool inThen = thenEnv.next.count(key);
             const bool inElse = elseEnv.next.count(key);
+            // a name left in `order` by a key since replaced (a whole write over slices): what
+            // took its place is merged under its own key
+            if (!inThen && !inElse) continue;
             SExpr tv;
             SExpr ev;
             if (inThen) tv = thenEnv.next.at(key);
@@ -4046,6 +4058,13 @@ private:
                 std::string base;
                 int lo, w;
                 if (splitSliceKey(k, base, lo, w)) {
+                    // the branch may hold these bits in a slice of another cut, which is
+                    // newer than any value of the whole variable it has
+                    std::vector<std::pair<int, int>> iv;
+                    sliceIntervals(b.next, base, iv);
+                    for (const auto& e : iv) {
+                        if (e.first < lo + w && lo < e.first + e.second) return readKey(k, b, false);
+                    }
                     const auto wit = b.next.find(base);
                     if (wit != b.next.end()) return sliceOf(wit->second, lo, w);
                     return priorNext(k, env);
@@ -4623,6 +4642,7 @@ private:
         std::vector<std::pair<const AstVar*, std::vector<SExpr>>> savedArrBind;
         std::vector<std::pair<const AstVar*, SLVal>> savedAlias;
         std::vector<std::pair<const AstVar*, std::string>> savedLocal;
+        std::vector<std::pair<const AstVar*, SExpr>> argInit;  // inputs the body writes
         for (size_t i = 0; i < formals.size(); ++i) {
             AstVar* const fp = formals[i];
             if (fp->direction().isWritable()) {
@@ -4658,8 +4678,19 @@ private:
             } else {
                 SExpr v
                     = args[i] ? materialize(lowerExpr(args[i], env)) : constExpr(0, fp->width());
-                if (m_bind.count(fp)) savedBind.emplace_back(fp, m_bind[fp]);
-                m_bind[fp] = v;
+                // An input the body assigns (for (b...) if (mask[b]) base[8*b +: 8] = ...;
+                // return base;) is a local of the call that starts as the argument's value,
+                // not a name for that value
+                const bool written = taskp->exists([&](const AstVarRef* rp) {
+                    return rp->varp() == fp && rp->access().isWriteOrRW();
+                });
+                if (written) {
+                    locals.push_back(fp);
+                    argInit.emplace_back(fp, v);
+                } else {
+                    if (m_bind.count(fp)) savedBind.emplace_back(fp, m_bind[fp]);
+                    m_bind[fp] = v;
+                }
             }
         }
         for (AstVar* const lp : locals) {
@@ -4682,6 +4713,7 @@ private:
         fenv.cur = env.cur;
         fenv.next = env.next;
         fenv.order = env.order;
+        for (const auto& ai : argInit) fenv.cur[m_localKey.at(ai.first)] = ai.second;
         VL_RESTORER(m_seq);
         VL_RESTORER(m_latch);
         const bool wasSeq = m_seq;
