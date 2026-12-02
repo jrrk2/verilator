@@ -3330,7 +3330,10 @@ private:
                     // statement may be what assigns it (mk[g] = '0; mk[g][i] = v; for each g)
                     const int lo = p - k * piece;
                     if (lo < 0 || lo < lv.slotMin || lo > lv.slotMax || lo % lv.slotStep) continue;
-                    if (!reached) next = materialize(readKey(e.key, env, true));
+                    // what the piece keeps when the index is elsewhere: for a nonblocking
+                    // write, what earlier nonblocking writes of this clock left it
+                    // (q[head] <= 0; q[tail] <= 1;), not the register
+                    if (!reached) next = materialize(readKey(e.key, env, blocking || !m_seq));
                     reached = true;
                     const auto hit = hits.emplace(lo, SExpr{});
                     if (hit.second) hit.first->second = eqConst(idx, static_cast<uint64_t>(lo));

@@ -54,6 +54,10 @@ module tb;
   logic [5:0] n = 0;
   logic [7:0] d = 0;
   logic [4:0] s = 0;
+  logic pop = 0, push = 0;
+  logic [1:0] head = 0, tail = 0;
+  wire [3:0] live;
+  logic [3:0] live_x = 0;
   wire [56:0] q;
   wire z;
   wire [14:0] p;
@@ -81,6 +85,13 @@ module tb;
       end
     end
   end
+  always_ff @(posedge clk) begin
+    if (rst) live_x <= '0;
+    else begin
+      if (pop) live_x[head] <= 1'b0;
+      if (push) live_x[tail] <= 1'b1;
+    end
+  end
   // {data, device, canceled, counted, fault}
   logic [14:0] p_x;
   always_comb begin
@@ -104,6 +115,10 @@ module tb;
       n = 6'($urandom());
       d = 8'($urandom());
       s = 5'($urandom());
+      pop = $urandom() % 2 != 0;
+      push = $urandom() % 2 != 0;
+      head = 2'($urandom());
+      tail = 2'($urandom());
       #1;
       if (p !== p_x || ones !== 3'($countones(n)) || ones4 !== 4'($countones({v, c, en, n, dev}))) begin
         $write("%%Error: d=%h dev=%b s=%b n=%b gives p=%h (%h) ones=%0d ones4=%0d\n", d, dev, s, n,
@@ -113,6 +128,10 @@ module tb;
       clk = 1;
       #1;
       // the register of the first two cycles' reset holds what the cells powered up with
+      if (i >= 2 && live !== live_x) begin
+        $write("%%Error: cycle %0d live=%b (%b)\n", i, live, live_x);
+        $stop;
+      end
       if (i >= 2 && (q[56] !== q_x[56] || q[54] !== q_x[54] || q[5:0] !== q_x[5:0] || z !== z_x
                      || (i > 60 && q !== q_x))) begin
         $write("%%Error: cycle %0d q=%h (%h) z=%b (%b)\n", i, q, q_x, z, z_x);

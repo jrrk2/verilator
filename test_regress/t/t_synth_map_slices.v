@@ -6,7 +6,7 @@
 
 // Fields of a packed struct written through if statements, where the writes of adjacent
 // fields reach the mapper as one slice that overlaps the slices written before, and
-// $countones of a signal
+// $countones of a signal, and bits of a register chosen by variables written twice in a clock
 
 typedef struct packed {
   logic valid;
@@ -41,7 +41,12 @@ module t (
     input logic [4:0] s,
     output pay_t p,
     output logic [2:0] ones,
-    output logic [3:0] ones4
+    output logic [3:0] ones4,
+    input logic pop,
+    input logic push,
+    input logic [1:0] head,
+    input logic [1:0] tail,
+    output logic [3:0] live
 );
   // Fields with a default, then more of them under an if that holds another if: the slice
   // that takes the place of the defaults' slices leaves nothing of them behind for the merge
@@ -90,6 +95,16 @@ module t (
       end
     end
     p.fault = d[3:0] + 4'd1;
+  end
+
+  // Two nonblocking writes to bits chosen by variables: the second keeps what the first left
+  // of the bits it does not write, not what the register held
+  always_ff @(posedge clk) begin
+    if (rst) live <= '0;
+    else begin
+      if (pop) live[head] <= 1'b0;
+      if (push) live[tail] <= 1'b1;
+    end
   end
 
   always_comb ones = 3'($countones(n));
