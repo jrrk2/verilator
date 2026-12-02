@@ -3561,7 +3561,17 @@ private:
                     // may drive the rest of it (pv[p] = '0; pv[p][b] = 1; in one block per p)
                     SLVal merged = mergeSliceInto(env.next, base, lo, w, rhs);
                     if (inCur) mergeSliceInto(env.cur, base, lo, w, rhs);
-                    env.setNext(merged.key, env.next.at(merged.key));
+                    // the slices the merged one took the place of are gone from `next`: out of
+                    // `order` with them, or a later merge of branches takes each for a key one
+                    // arm left alone and writes it back beside the slice that covers it
+                    env.order.erase(std::remove_if(env.order.begin(), env.order.end(),
+                                                   [&](const std::string& k) {
+                                                       return !env.next.count(k);
+                                                   }),
+                                    env.order.end());
+                    if (std::find(env.order.begin(), env.order.end(), merged.key)
+                        == env.order.end())
+                        env.order.push_back(merged.key);
                     return;
                 }
             }
@@ -3976,6 +3986,36 @@ private:
                 // the arms began as copies of env, so its slices are in both
                 env.eraseNextSlices(base);
                 if (cur) eraseSlices(env.cur, base);
+            }
+        }
+        // A slice both arms no longer hold was taken over in each of them, by a write of the
+        // whole variable or by a wider slice: it is not env's any more either.  Left in, it
+        // would sit beside (and, laid out by position, over) what the arms put in its place.
+        {
+            std::string base;
+            int lo, w;
+            bool any = false;
+            for (auto it = env.next.begin(); it != env.next.end();) {
+                if (splitSliceKey(it->first, base, lo, w) && !thenEnv.next.count(it->first)
+                    && !elseEnv.next.count(it->first)) {
+                    it = env.next.erase(it);
+                    any = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (any)
+                env.order.erase(std::remove_if(env.order.begin(), env.order.end(),
+                                               [&](const std::string& k) {
+                                                   return !env.next.count(k);
+                                               }),
+                                env.order.end());
+            for (auto it = env.cur.begin(); it != env.cur.end();) {
+                if (splitSliceKey(it->first, base, lo, w) && !thenEnv.cur.count(it->first)
+                    && !elseEnv.cur.count(it->first))
+                    it = env.cur.erase(it);
+                else
+                    ++it;
             }
         }
         // next: keys driven by either branch
@@ -5280,6 +5320,24 @@ private:
         if (VN_IS(up, CountOnes)) {
             if (a.hasVal)
                 return constExpr(static_cast<uint64_t>(std::bitset<64>(a.val).count()), width);
+            // the number of ones: the bits added up in a balanced tree, each level one bit wider
+            const SExpr src = materialize(a);
+            if (src.width == 1) return resize(src, width, false);
+            std::vector<SExpr> terms;
+            for (int i = 0; i < src.width; ++i) terms.push_back(sliceOf(src, i, 1));
+            int w = 1;
+            while (terms.size() > 1) {
+                std::vector<SExpr> sums;
+                for (size_t i = 0; i + 1 < terms.size(); i += 2) {
+                    sums.push_back(genBinary("adder", materialize(resize(terms[i], w + 1, false)),
+                                             materialize(resize(terms[i + 1], w + 1, false)),
+                                             w + 1, w + 1));
+                }
+                if (terms.size() & 1) sums.push_back(resize(terms.back(), w + 1, false));
+                terms.swap(sums);
+                ++w;
+            }
+            return resize(terms[0], width, false);
         }
         if (VN_IS(up, IsUnknown)) return constExpr(0, 1);  // no X in hardware
         warnNode(up, "unsupported unary operator replaced by operand");
