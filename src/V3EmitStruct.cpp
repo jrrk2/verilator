@@ -4063,7 +4063,8 @@ private:
                     std::vector<std::pair<int, int>> iv;
                     sliceIntervals(b.next, base, iv);
                     for (const auto& e : iv) {
-                        if (e.first < lo + w && lo < e.first + e.second) return readKey(k, b, false);
+                        if (e.first < lo + w && lo < e.first + e.second)
+                            return readKey(k, b, false);
                     }
                     const auto wit = b.next.find(base);
                     if (wit != b.next.end()) return sliceOf(wit->second, lo, w);
