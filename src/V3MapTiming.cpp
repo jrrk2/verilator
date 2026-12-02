@@ -227,10 +227,12 @@ PinClass classify(const V3MapTiming::Cell& c, const std::string& p, bool out) {
             const bool carry = p == "CARRYCASCOUT" || p == "CARRYOUT";
             if (p == "PCOUT")
                 return preg ? pin(Kind::SeqOut, "CLK", kDspClkQ + kDspPcoutExtra)
-                       : (mreg || areg || breg) ? pin(Kind::Ignore) : pin(Kind::CombOut);
+                       : (mreg || areg || breg) ? pin(Kind::Ignore)
+                                                : pin(Kind::CombOut);
             if (carry)
-                return mult ? pin(Kind::Ignore)
-                       : preg ? pin(Kind::SeqOut, "CLK", kDspClkQ) : pin(Kind::CombOut);
+                return mult   ? pin(Kind::Ignore)
+                       : preg ? pin(Kind::SeqOut, "CLK", kDspClkQ)
+                              : pin(Kind::CombOut);
             if (p != "P") return pin(Kind::Ignore);
             if (preg) return pin(Kind::SeqOut, "CLK", kDspClkQ);
             if (mreg) return pin(Kind::SeqOut, "CLK", kDspMregClkQ);
@@ -242,7 +244,9 @@ PinClass classify(const V3MapTiming::Cell& c, const std::string& p, bool out) {
             if (mreg) return pin(Kind::SeqIn, "CLK", kDspInSetupToM);
             if (preg)
                 return pin(Kind::SeqIn, "CLK",
-                           (!mult ? kDspAbAddComb : p == "A" ? kDspAComb : kDspBComb)
+                           (!mult      ? kDspAbAddComb
+                            : p == "A" ? kDspAComb
+                                       : kDspBComb)
                                + kDspPregSetup);
             return pin(Kind::CombIn);
         }
@@ -542,8 +546,8 @@ struct V3MapTiming::Impl final {
             // Likewise a DSP48E1's PCOUT to the PCIN above it, and its
             // CARRYCASCOUT to CARRYCASCIN
             const bool fromPcout = dn.find("/PCOUT[") != std::string::npos;
-            const bool fromCasc = dn.size() >= 13
-                                  && dn.compare(dn.size() - 13, 13, "/CARRYCASCOUT") == 0;
+            const bool fromCasc
+                = dn.size() >= 13 && dn.compare(dn.size() - 13, 13, "/CARRYCASCOUT") == 0;
             for (const NodeId s : n.sinks) {
                 const std::string& sn = nodeName[size_t(s)];
                 const bool carryIn

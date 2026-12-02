@@ -41,8 +41,10 @@ for name, cell in cells.items():
                 driver[bit] = name
 live = {name for name, cell in cells.items() if cell['type'] not in plain}
 work = list(live)
-work += [driver[b] for p in module['ports'].values() if p['direction'] != 'input'
-         for b in p['bits'] if b in driver]
+work += [
+    driver[b] for p in module['ports'].values() if p['direction'] != 'input' for b in p['bits']
+    if b in driver
+]
 while work:
     name = work.pop()
     live.add(name)

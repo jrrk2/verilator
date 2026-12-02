@@ -34,10 +34,10 @@ levels = {}
 
 def level(cell):
     if id(cell) not in levels:
-        levels[id(cell)] = 1 + max(
-            (level(driver[b]) for p, bits in cell['connections'].items() if p != 'O'
-             for b in bits if b in driver),
-            default=0)
+        levels[id(cell)] = 1 + max((level(driver[b])
+                                    for p, bits in cell['connections'].items() if p != 'O'
+                                    for b in bits if b in driver),
+                                   default=0)
     return levels[id(cell)]
 
 

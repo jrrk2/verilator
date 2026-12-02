@@ -66,8 +66,8 @@
 #include <functional>
 #include <iomanip>
 #include <map>
-#include <numeric>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -333,7 +333,8 @@ class StructModule final {
     const AstAlways* m_alwaysp = nullptr;  // block being lowered
     std::unordered_set<std::string> m_localKeys;  // keys of inlined function locals
     std::unordered_set<std::string> m_loopIdxKeys;  // keys of this block's for loop indices
-    std::unordered_set<std::string> m_procLocalNames;  // variables declared inside procedural blocks
+    std::unordered_set<std::string>
+        m_procLocalNames;  // variables declared inside procedural blocks
     std::unordered_set<std::string> m_portElems;  // names of the elements of port arrays (arr[3])
     SExpr m_clk;
     bool m_negedge = false;
@@ -2472,8 +2473,8 @@ private:
                     int lo = width;
                     for (const SExpr& part : cit->second) {
                         lo -= part.width;
-                        const std::string sub = key + "[" + std::to_string(lo) + "+:"
-                                                + std::to_string(part.width) + "]";
+                        const std::string sub = key + "[" + std::to_string(lo)
+                                                + "+:" + std::to_string(part.width) + "]";
                         if (!absorbSyncRead(sub, keyRefs(sub), part, en, enPath, part.width))
                             genDff(sub, keyRefs(sub), part, en, part.width, 0, false);
                     }
@@ -3528,7 +3529,8 @@ private:
                     SExpr merged;
                     merged.width = ew;
                     merged.text = "{";
-                    if (lo + w < ew) merged.text += sliceOf(whole, lo + w, ew - lo - w).text + ", ";
+                    if (lo + w < ew)
+                        merged.text += sliceOf(whole, lo + w, ew - lo - w).text + ", ";
                     merged.text += part.text;
                     if (lo > 0) merged.text += ", " + sliceOf(whole, 0, lo).text;
                     merged.text += "}";
@@ -3564,11 +3566,10 @@ private:
                     // the slices the merged one took the place of are gone from `next`: out of
                     // `order` with them, or a later merge of branches takes each for a key one
                     // arm left alone and writes it back beside the slice that covers it
-                    env.order.erase(std::remove_if(env.order.begin(), env.order.end(),
-                                                   [&](const std::string& k) {
-                                                       return !env.next.count(k);
-                                                   }),
-                                    env.order.end());
+                    env.order.erase(
+                        std::remove_if(env.order.begin(), env.order.end(),
+                                       [&](const std::string& k) { return !env.next.count(k); }),
+                        env.order.end());
                     if (std::find(env.order.begin(), env.order.end(), merged.key)
                         == env.order.end())
                         env.order.push_back(merged.key);
@@ -3725,10 +3726,13 @@ private:
             return 1;
         }
         if (VN_IS(np, Add) || VN_IS(np, Cond)) {
-            AstNodeExpr* const ap = VN_IS(np, Add) ? VN_AS(np, Add)->lhsp() : VN_AS(np, Cond)->thenp();
-            AstNodeExpr* const bp = VN_IS(np, Add) ? VN_AS(np, Add)->rhsp() : VN_AS(np, Cond)->elsep();
+            AstNodeExpr* const ap
+                = VN_IS(np, Add) ? VN_AS(np, Add)->lhsp() : VN_AS(np, Cond)->thenp();
+            AstNodeExpr* const bp
+                = VN_IS(np, Add) ? VN_AS(np, Add)->rhsp() : VN_AS(np, Cond)->elsep();
             if (VN_IS(np, Add)) {
-                const std::pair<long long, long long> ra = exprRange(ap, env), rb = exprRange(bp, env);
+                const std::pair<long long, long long> ra = exprRange(ap, env),
+                                                      rb = exprRange(bp, env);
                 const int width = np->width();
                 const long long top = width >= 62 ? (1LL << 62) : (1LL << width) - 1;
                 if (ra.second > top - rb.second) return 1;
@@ -4005,11 +4009,10 @@ private:
                 }
             }
             if (any)
-                env.order.erase(std::remove_if(env.order.begin(), env.order.end(),
-                                               [&](const std::string& k) {
-                                                   return !env.next.count(k);
-                                               }),
-                                env.order.end());
+                env.order.erase(
+                    std::remove_if(env.order.begin(), env.order.end(),
+                                   [&](const std::string& k) { return !env.next.count(k); }),
+                    env.order.end());
             for (auto it = env.cur.begin(); it != env.cur.end();) {
                 if (splitSliceKey(it->first, base, lo, w) && !thenEnv.cur.count(it->first)
                     && !elseEnv.cur.count(it->first))

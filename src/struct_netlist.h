@@ -1262,9 +1262,8 @@ private:
                 // x[k][lo +: w] = v on an unpacked array: those bits of element k
                 if (!isConstExpr(base->args[1], sc)
                     || (lhs->kind != Expr::PARTSEL && !isConstExpr(lhs->args[1], sc)))
-                    die(m_d->label + ": dynamic index on assignment target '"
-                        + base->args[0]->name + "' unsupported (" + what + " in " + sc.mod->name
-                        + ")");
+                    die(m_d->label + ": dynamic index on assignment target '" + base->args[0]->name
+                        + "' unsupported (" + what + " in " + sc.mod->name + ")");
                 const long long k = constOf(base->args[1], sc) - ep->elemLo;
                 long long lo;
                 if (lhs->kind == Expr::PARTSEL)
@@ -1273,9 +1272,10 @@ private:
                     lo = constOf(lhs->args[1], sc);
                     if (lhs->kind == Expr::PARTSEL_UP && lhs->ival2) lo = lo - lhs->ival + 1;
                 }
-                const int selW = lhs->kind == Expr::BITSEL    ? 1
-                                 : lhs->kind == Expr::PARTSEL ? std::abs(lhs->ival - lhs->ival2) + 1
-                                                              : lhs->ival;
+                const int selW = lhs->kind == Expr::BITSEL ? 1
+                                 : lhs->kind == Expr::PARTSEL
+                                     ? std::abs(lhs->ival - lhs->ival2) + 1
+                                     : lhs->ival;
                 if (lo < 0 || lo + selW > ep->elemW)
                     die(m_d->label + ": select outside element of '" + base->args[0]->name + "' ("
                         + what + " in " + sc.mod->name + ")");
