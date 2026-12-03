@@ -4258,8 +4258,14 @@ private:
                     Lut* privp = nullptr;  // src LUT read only by D
                     if (isBuf(D)) {
                         const auto sit = luts.find(src);
+                        // A node named po<k> IS output k: whatever pin that output feeds
+                        // (another register's D, an enable, a cell pin) reads it too, though
+                        // no LUT does, so it is not this register's to complement.  (Taken
+                        // as private, the other register silently got the complement of its
+                        // D: two registers capturing one inverted value, one of them stored
+                        // inverted.)
                         if (sit != luts.end() && !sit->second.ins.empty()
-                            && readers[src].size() == 1)
+                            && readers[src].size() == 1 && src.compare(0, 2, "po") != 0)
                             privp = &sit->second;
                         if (privp && privp->ins.size() == 1 && privp->ins[0] == pi)
                             continue;  // toggle
