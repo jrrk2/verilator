@@ -165,6 +165,9 @@ struct SLVal final {
     int baseOff = 0;  // sliceDynamic: where in baseKey's variable those bits start
     long long slotMin = 0, slotMax = -1;  // sliceDynamic: the values idx can take
     long long slotStep = 1;  // sliceDynamic: idx is a multiple of this
+    // sliceDynamic, when the places are listed: where the index puts the slice for each value
+    // of idx (then the low bits of the index's variable that decide it), -1: outside the vector
+    std::vector<long long> places;
 };
 
 // Memory candidate (sv_memory.memory_info)
@@ -2807,6 +2810,7 @@ private:
     // bits [lo+:w] of a value (which may need materialising)
     SExpr sliceOf(const SExpr& v, int lo, int w) {
         if (v.hasVal) return constExpr(maskTo(v.val >> lo, w), w);
+        if (lo == 0 && w == v.width) return v;  // all of it (a scalar has no bit 0 to name)
         const SExpr m = materialize(v);
         SExpr e;
         e.text = w == 1
@@ -3312,7 +3316,15 @@ private:
             // (buf[16 * n +: 32] = word), so the vector is taken in pieces of their common
             // divisor: piece p gets part k of the value when the index is p - k pieces
             const int w = lv.width;
-            const int piece = static_cast<int>(gcdLL(lv.slotStep, w));
+            // which values of the index put the slice at a place, when they are listed
+            std::map<long long, std::vector<uint64_t>> placed;
+            long long common = lv.places.empty() ? lv.slotStep : 0;
+            for (size_t v = 0; v < lv.places.size(); ++v) {
+                if (lv.places[v] < 0) continue;
+                placed[lv.places[v]].push_back(v);
+                common = gcdLL(common, lv.places[v]);
+            }
+            const int piece = static_cast<int>(gcdLL(common, w));
             const SExpr idx = materialize(lv.idx);
             const SExpr value = piece == w ? rhs : materialize(rhs);
             std::map<int, SExpr> hits;
@@ -3329,14 +3341,25 @@ private:
                     // A piece the index can't reach is left alone: not even read, as a later
                     // statement may be what assigns it (mk[g] = '0; mk[g][i] = v; for each g)
                     const int lo = p - k * piece;
-                    if (lo < 0 || lo < lv.slotMin || lo > lv.slotMax || lo % lv.slotStep) continue;
+                    if (lo < 0) continue;
+                    if (lv.places.empty()
+                            ? (lo < lv.slotMin || lo > lv.slotMax || lo % lv.slotStep)
+                            : !placed.count(lo))
+                        continue;
                     // what the piece keeps when the index is elsewhere: for a nonblocking
                     // write, what earlier nonblocking writes of this clock left it
                     // (q[head] <= 0; q[tail] <= 1;), not the register
                     if (!reached) next = materialize(readKey(e.key, env, blocking || !m_seq));
                     reached = true;
                     const auto hit = hits.emplace(lo, SExpr{});
-                    if (hit.second) hit.first->second = eqConst(idx, static_cast<uint64_t>(lo));
+                    if (hit.second && lv.places.empty()) {
+                        hit.first->second = eqConst(idx, static_cast<uint64_t>(lo));
+                    } else if (hit.second) {
+                        SExpr any = constExpr(0, 1);
+                        for (const uint64_t v : placed.at(lo))
+                            any = materialize(orBits(any, eqConst(idx, v)));
+                        hit.first->second = any;
+                    }
                     next = genMux(hit.first->second, next,
                                   piece == w ? value : sliceOf(value, k * piece, piece), piece);
                 }
@@ -3686,6 +3709,14 @@ private:
         const SExpr v = lowerExpr(np, env);
         if (v.hasVal) return {static_cast<long long>(v.val), static_cast<long long>(v.val)};
         if (const AstExtend* const ep = VN_CAST(np, Extend)) return exprRange(ep->lhsp(), env);
+        if (const AstSel* const sp = VN_CAST(np, Sel)) {
+            // the low bits of a wider value, when they are all of it
+            const AstConst* const lc = VN_CAST(sp->lsbp(), Const);
+            if (lc && lc->width() <= 64 && !lc->toUQuad()) {
+                const std::pair<long long, long long> r = exprRange(sp->fromp(), env);
+                return r.second <= top ? r : full;
+            }
+        }
         if (const AstAdd* const ap = VN_CAST(np, Add)) {
             const auto a = exprRange(ap->lhsp(), env), b = exprRange(ap->rhsp(), env);
             if (a.second > top - b.second) return full;
@@ -3707,11 +3738,160 @@ private:
         return full;
     }
 
+    // An index expression as mul * v + add for one subexpression v (varp; null: a constant):
+    // r[25 * i + 16 +: 8] has four places, those of i, not the hundred of the vector's bits.
+    // The equation holds modulo two to the expression's width, and exactly when `exact`:
+    // every sum, product and narrowing on the way is taken as it is computed, wrapping
+    // included, so 3'(p + 1) is p + 1 modulo 8. Nothing is lowered but the leaves.
+    struct Affine final {
+        bool ok = false;
+        AstNodeExpr* varp = nullptr;
+        long long mul = 0;
+        long long add = 0;
+        int vbits = 0;  // v's width
+        bool exact = true;
+    };
+    static constexpr int AFFINE_BITS = 40;  // the widest modulus, and constants, kept
+    static long long affineTop(int width) {
+        return (1LL << std::min(width, AFFINE_BITS)) - 1;
+    }
+    // `a` as the value of an expression `width` wide
+    static Affine affineAt(Affine a, int width) {
+        const long long top = affineTop(width);
+        const long long vmax = a.varp ? affineTop(a.vbits) : 0;
+        if (a.mul > top || a.add > top || (a.mul && vmax > (top - a.add) / a.mul)) {
+            if (width > AFFINE_BITS) return Affine{};  // too large to follow
+            a.exact = false;
+            a.mul &= top;
+            a.add &= top;
+        }
+        return a;
+    }
+    Affine exprAffine(AstNodeExpr* np, Env& env) {
+        static constexpr int MAX_VAR_WIDTH = 32;
+        const int width = np->width();
+        Affine leaf;  // the expression itself for v
+        leaf.ok = width <= MAX_VAR_WIDTH;
+        leaf.varp = np;
+        leaf.mul = 1;
+        leaf.vbits = width;
+        if (const AstExtend* const ep = VN_CAST(np, Extend)) {
+            // a value that wrapped before it was widened is not that sum any more
+            const Affine a = exprAffine(ep->lhsp(), env);
+            if (a.ok && a.exact) return a;
+            leaf.varp = ep->lhsp();
+            leaf.vbits = ep->lhsp()->width();
+            leaf.ok = leaf.vbits <= MAX_VAR_WIDTH;
+            return leaf;
+        }
+        if (const AstSel* const sp = VN_CAST(np, Sel)) {
+            // the low bits of a value
+            const AstConst* const lc = VN_CAST(sp->lsbp(), Const);
+            if (lc && lc->width() <= 64 && !lc->toUQuad()) {
+                const Affine a = exprAffine(sp->fromp(), env);
+                if (a.ok) return affineAt(a, width);
+            }
+            return leaf;
+        }
+        if (VN_IS(np, Mul) || VN_IS(np, MulS) || VN_IS(np, Add)) {
+            AstNodeBiop* const bp = VN_AS(np, NodeBiop);
+            const Affine a = exprAffine(bp->lhsp(), env), b = exprAffine(bp->rhsp(), env);
+            if (!a.ok || !b.ok || (a.varp && b.varp)) return leaf;
+            const Affine& c = a.varp ? b : a;  // the constant one
+            Affine r = a.varp ? a : b;
+            r.exact = a.exact && b.exact;
+            if (VN_IS(np, Add)) {
+                r.add += c.add;
+            } else {
+                if (c.add > affineTop(AFFINE_BITS / 2) || r.mul > affineTop(AFFINE_BITS / 2)
+                    || r.add > affineTop(AFFINE_BITS / 2))
+                    return leaf;
+                r.mul *= c.add;
+                r.add *= c.add;
+                if (!r.mul) r.varp = nullptr;
+            }
+            const Affine at = affineAt(r, width);
+            return at.ok ? at : leaf;
+        }
+        const AstNodeExpr* scaledp = nullptr;  // x << k and {x, zeros}: x times a power of two
+        int shift = 0;
+        if (const AstShiftL* const sp = VN_CAST(np, ShiftL)) {
+            const AstConst* const kc = VN_CAST(sp->rhsp(), Const);
+            if (!kc || kc->width() > 64 || kc->toUQuad() >= AFFINE_BITS / 2) return leaf;
+            scaledp = sp->lhsp();
+            shift = static_cast<int>(kc->toUQuad());
+        } else if (const AstConcat* const cp = VN_CAST(np, Concat)) {
+            const AstConst* const zc = VN_CAST(cp->rhsp(), Const);
+            if (!zc || !zc->isZero() || cp->rhsp()->width() >= AFFINE_BITS / 2) return leaf;
+            scaledp = cp->lhsp();
+            shift = cp->rhsp()->width();
+        }
+        if (scaledp) {
+            Affine r = exprAffine(const_cast<AstNodeExpr*>(scaledp), env);
+            if (!r.ok || r.mul > affineTop(AFFINE_BITS / 2) || r.add > affineTop(AFFINE_BITS / 2))
+                return leaf;
+            r.mul <<= shift;
+            r.add <<= shift;
+            const Affine at = affineAt(r, width);
+            return at.ok ? at : leaf;
+        }
+        const SExpr v = lowerExpr(np, env);
+        if (!v.hasVal) return leaf;
+        Affine r;
+        r.ok = v.val <= static_cast<uint64_t>(affineTop(AFFINE_BITS));
+        r.add = static_cast<long long>(v.val);
+        return r;
+    }
+
+    // Where an index `width` wide puts a select, below `limit`, for each value of the low
+    // `cmpBits` bits of its variable (-1: nowhere below); empty when that can't be listed
+    static std::vector<long long> indexPlaces(const Affine& a, int width, long long limit,
+                                              int& cmpBits) {
+        static constexpr int MAX_ENUM_BITS = 10;
+        std::vector<long long> places;
+        if (!a.ok || !a.varp || !a.mul || limit <= 0) return places;
+        long long n = 0;
+        long long mask = -1;
+        if (a.exact) {
+            // only the values that reach below the limit, however wide the variable
+            if (a.add >= limit) return places;
+            cmpBits = a.vbits;
+            n = std::min(affineTop(a.vbits), (limit - 1 - a.add) / a.mul) + 1;
+        } else {
+            // modulo 2^width the place depends on as many low bits of v as mul leaves
+            if (width > AFFINE_BITS) return places;
+            mask = affineTop(width);
+            int zeros = 0;
+            while (!((a.mul >> zeros) & 1)) ++zeros;
+            cmpBits = std::min(a.vbits, width - zeros);
+            if (cmpBits > MAX_ENUM_BITS) return places;
+            n = 1LL << cmpBits;
+        }
+        if (n > MAX_SLICE_SLOTS) return places;
+        bool any = false;
+        for (long long v = 0; v < n; ++v) {
+            const long long at = (a.mul * v + a.add) & mask;
+            places.push_back(at < limit ? at : -1);
+            any = any || at < limit;
+        }
+        if (!any) places.clear();
+        return places;
+    }
+
     // A number every value of an index expression is a multiple of (1 when its form shows none)
     long long exprStep(AstNodeExpr* np, Env& env) {
         const SExpr v = lowerExpr(np, env);
         if (v.hasVal) return v.val ? static_cast<long long>(v.val) : 0;  // 0: a multiple of all
         if (const AstExtend* const ep = VN_CAST(np, Extend)) return exprStep(ep->lhsp(), env);
+        if (const AstSel* const sp = VN_CAST(np, Sel)) {
+            const AstConst* const lc = VN_CAST(sp->lsbp(), Const);
+            const int width = np->width();
+            const long long top = width >= 62 ? (1LL << 62) : (1LL << width) - 1;
+            if (lc && lc->width() <= 64 && !lc->toUQuad()
+                && exprRange(sp->fromp(), env).second <= top)
+                return exprStep(sp->fromp(), env);
+            return 1;
+        }
         if (const AstMul* const mp = VN_CAST(np, Mul)) {
             // only without wrap-around, which exprRange's caller has from the same bounds
             const long long a = exprStep(mp->lhsp(), env), b = exprStep(mp->rhsp(), env);
@@ -3806,9 +3986,47 @@ private:
                 return lv;
             }
             const int w = sp->widthConst();
+            if (!base.sliceDynamic && base.width > 0 && w > 0) {
+                int cmpBits = 0;
+                const Affine af = exprAffine(sp->lsbp(), env);
+                const std::vector<long long> places
+                    = indexPlaces(af, sp->lsbp()->width(), base.width, cmpBits);
+                std::string sliceBase;
+                int sliceLo = 0, sliceW = 0;
+                const bool onSlice = splitSliceKey(base.key, sliceBase, sliceLo, sliceW);
+                if (!places.empty()
+                    && (base.key.find('[') == std::string::npos || onSlice
+                        || m_portElems.count(base.key))) {
+                    // vector[mul * v + add +: w] = x: a conditional write for each value of v
+                    const SExpr var = materialize(lowerExpr(af.varp, env));
+                    const std::string at = "(" + std::to_string(af.mul) + "*" + var.text + "+"
+                                           + std::to_string(af.add) + ")";
+                    lv.ok = true;
+                    lv.sliceDynamic = true;
+                    lv.places = places;
+                    lv.baseKey = onSlice ? sliceBase : base.key;
+                    lv.baseOff = sliceLo;
+                    lv.baseWidth = base.width;
+                    lv.idx = materialize(sliceOf(var, 0, cmpBits));
+                    lv.width = w;
+                    lv.key = base.key + "[" + at + "+:" + std::to_string(w) + "]";
+                    lv.text = base.text + "[" + at + " +: " + std::to_string(w) + "]";
+                    return lv;
+                }
+            }
             const SExpr lsbE = lowerExpr(sp->lsbp(), env);
             if (lsbE.hasVal) {
                 const int lsb = static_cast<int>(lsbE.val);
+                if (!base.places.empty() && lsb >= 0 && lsb + w <= base.width) {
+                    // some bits of what a variable places: placed by the same variable
+                    for (long long& at : base.places) {
+                        if (at >= 0) at += lsb;
+                    }
+                    base.width = w;
+                    base.key += "[" + std::to_string(lsb) + "+:" + std::to_string(w) + "]";
+                    base.text += "[" + std::to_string(lsb) + " +: " + std::to_string(w) + "]";
+                    return base;
+                }
                 if (lsb == 0 && w == base.width) return base;  // whole-width select
                 lv.ok = true;
                 lv.key = base.key + "[" + std::to_string(lsb) + "+:" + std::to_string(w) + "]";
@@ -5128,6 +5346,38 @@ private:
     SExpr lowerSel(AstSel* sp, Env& env) {
         const int w = sp->widthConst();
         SExpr base = materialize(lowerExpr(sp->fromp(), env));
+        int cmpBits = 0;
+        const Affine af = exprAffine(sp->lsbp(), env);
+        const std::vector<long long> places
+            = w > 0 ? indexPlaces(af, sp->lsbp()->width(), base.width - w + 1, cmpBits)
+                    : std::vector<long long>{};
+        if (!places.empty() && places.size() <= MAX_ELEMENT_MUX) {
+            // vector[mul * v + add +: w] (arr[i] and arr[i].field of a packed array are that):
+            // the places v can make it, behind a mux tree on v's bits, log2(n) deep. A level
+            // whose bit of v is constant folds away in the netlist, where a compare against
+            // each place would keep every one behind a mux, and a select at a variable bit
+            // position costs a mux per position and bit. Past the vector reads as zero.
+            const int n = static_cast<int>(places.size());
+            const SExpr idx = materialize(sliceOf(materialize(lowerExpr(af.varp, env)), 0, cmpBits));
+            int nb = 0;
+            while ((1 << nb) < n) ++nb;
+            const std::function<SExpr(int, int)> tree = [&](int lo, int bit) -> SExpr {
+                if (lo >= n) return constExpr(0, w);
+                if (bit < 0) {
+                    if (places[lo] < 0) return constExpr(0, w);
+                    return materialize(sliceOf(base, static_cast<int>(places[lo]), w));
+                }
+                if (bit >= idx.width) return tree(lo, bit - 1);  // v too narrow to reach: bit 0
+                return genMux(materialize(sliceOf(idx, bit, 1)), materialize(tree(lo, bit - 1)),
+                              materialize(tree(lo + (1 << bit), bit - 1)), w);
+            };
+            SExpr acc = tree(0, nb - 1);
+            if (idx.width > nb) {
+                const SExpr inRange = materialize(eqConst(sliceOf(idx, nb, idx.width - nb), 0));
+                acc = genMux(inRange, materialize(constExpr(0, w)), materialize(acc), w);
+            }
+            return acc;
+        }
         const SExpr lsbE = lowerExpr(sp->lsbp(), env);
         if (lsbE.hasVal) {
             const int lsb = static_cast<int>(lsbE.val);
@@ -5154,57 +5404,6 @@ private:
             e.width = w;
             e.refs = base.refs;
             return e;
-        }
-        {
-            // arr[i] on a packed array: Verilator makes it arr[i*W +: W] (the
-            // product narrowed to the bits it needs).  Select the element with
-            // a mux chain, as a register array is, rather than leave the
-            // netlist a part-select at a dynamic bit position (one mux per
-            // position and bit downstream).
-            AstNodeExpr* lp = sp->lsbp();
-            while (AstSel* const nsp = VN_CAST(lp, Sel)) {
-                const AstConst* const lc = VN_CAST(nsp->lsbp(), Const);
-                if (!lc || lc->toUInt() != 0) break;
-                lp = nsp->fromp();
-            }
-            if (VN_IS(lp, Mul) || VN_IS(lp, MulS)) {
-                AstNodeBiop* const mp = VN_AS(lp, NodeBiop);
-                const AstConst* kc = VN_CAST(mp->rhsp(), Const);
-                AstNodeExpr* ip = mp->lhsp();
-                if (!kc) {
-                    kc = VN_CAST(mp->lhsp(), Const);
-                    ip = mp->rhsp();
-                }
-                if (kc && kc->width() <= 64 && w > 0 && kc->toUQuad() == static_cast<uint64_t>(w)
-                    && base.width % w == 0 && base.width / w <= MAX_ELEMENT_MUX) {
-                    const int n = base.width / w;
-                    const SExpr idx = materialize(lowerExpr(ip, env));
-                    // A mux tree on the index's bits, log2(n) deep: a level whose
-                    // index bit is constant (an index 8*p + 3 has three) folds away
-                    // in the netlist, where a chain of compares against each
-                    // element would keep every element behind a mux.  Past the last
-                    // element reads as zero, as a select by position does.
-                    int nb = 0;
-                    while ((1 << nb) < n) ++nb;
-                    const std::function<SExpr(int, int)> tree = [&](int lo, int bit) -> SExpr {
-                        if (lo >= n) return constExpr(0, w);
-                        if (bit < 0) return materialize(sliceOf(base, lo * w, w));
-                        if (bit >= idx.width)
-                            return tree(lo,
-                                        bit - 1);  // an index too narrow to reach: that bit is 0
-                        return genMux(materialize(sliceOf(idx, bit, 1)),
-                                      materialize(tree(lo, bit - 1)),
-                                      materialize(tree(lo + (1 << bit), bit - 1)), w);
-                    };
-                    SExpr acc = tree(0, nb - 1);
-                    if (idx.width > nb) {
-                        const SExpr inRange
-                            = materialize(eqConst(sliceOf(idx, nb, idx.width - nb), 0));
-                        acc = genMux(inRange, materialize(constExpr(0, w)), materialize(acc), w);
-                    }
-                    return acc;
-                }
-            }
         }
         const SExpr idx = materialize(lsbE);
         if (base.isConst) {
