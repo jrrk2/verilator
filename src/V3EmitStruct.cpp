@@ -3752,9 +3752,7 @@ private:
         bool exact = true;
     };
     static constexpr int AFFINE_BITS = 40;  // the widest modulus, and constants, kept
-    static long long affineTop(int width) {
-        return (1LL << std::min(width, AFFINE_BITS)) - 1;
-    }
+    static long long affineTop(int width) { return (1LL << std::min(width, AFFINE_BITS)) - 1; }
     // `a` as the value of an expression `width` wide
     static Affine affineAt(Affine a, int width) {
         const long long top = affineTop(width);
@@ -5358,7 +5356,8 @@ private:
             // each place would keep every one behind a mux, and a select at a variable bit
             // position costs a mux per position and bit. Past the vector reads as zero.
             const int n = static_cast<int>(places.size());
-            const SExpr idx = materialize(sliceOf(materialize(lowerExpr(af.varp, env)), 0, cmpBits));
+            const SExpr idx
+                = materialize(sliceOf(materialize(lowerExpr(af.varp, env)), 0, cmpBits));
             int nb = 0;
             while ((1 << nb) < n) ++nb;
             const std::function<SExpr(int, int)> tree = [&](int lo, int bit) -> SExpr {
