@@ -2981,7 +2981,17 @@ private:
         } else if (AstInitialAutomaticStmt* const iap = VN_CAST(nodep, InitialAutomaticStmt)) {
             lowerStmts(iap->stmtsp(), env);
         } else if (AstInitialStaticStmt* const isp = VN_CAST(nodep, InitialStaticStmt)) {
-            lowerStmts(isp->stmtsp(), env);
+            // The initialiser of a static variable declared in the block runs once, before
+            // time starts.  In a clocked block that variable is a register (reg old; old <= x;
+            // if (old & ~x) ...): its default reset is the power-up value, not an assignment
+            // of every clock, which would make every read of it a constant and drop the
+            // register.
+            bool onlyResets = m_seq;
+            for (AstNode* sp = isp->stmtsp(); sp && onlyResets; sp = sp->nextp()) {
+                const AstAssign* const ap = VN_CAST(sp, Assign);
+                onlyResets = ap && VN_IS(ap->rhsp(), CReset);
+            }
+            if (!onlyResets) lowerStmts(isp->stmtsp(), env);
         } else if (VN_IS(nodep, Display) || VN_IS(nodep, Stop) || VN_IS(nodep, Finish)
                    || VN_IS(nodep, Delay) || VN_IS(nodep, NodeCoverOrAssert)
                    || VN_IS(nodep, PrintTimeScale) || VN_IS(nodep, TimeFormat)
