@@ -6096,7 +6096,20 @@ private:
     }
 
     // $readmemh text: hex words, @addr markers, // comments (also under $MEM_INIT_DIR)
-    static bool readHex(const std::string& path, std::vector<uint64_t>& words) {
+    // A word of a memory's initial contents, of any width: 64 bits at a time, the low ones first
+    using MemWord = std::vector<uint64_t>;
+    static bool memBit(const std::vector<MemWord>& image, size_t word, int bit) {
+        if (word >= image.size() || bit < 0) return false;
+        const size_t at = static_cast<size_t>(bit) / 64;
+        return at < image[word].size() && ((image[word][at] >> (bit % 64)) & 1);
+    }
+    static void memSetBit(std::vector<MemWord>& image, size_t word, int bit) {
+        if (image.size() <= word) image.resize(word + 1);
+        const size_t at = static_cast<size_t>(bit) / 64;
+        if (image[word].size() <= at) image[word].resize(at + 1, 0);
+        image[word][at] |= 1ULL << (bit % 64);
+    }
+    static bool readHex(const std::string& path, std::vector<MemWord>& words) {
         std::ifstream in{path};
         if (!in) {
             if (const char* d = std::getenv("MEM_INIT_DIR")) in.open(std::string(d) + "/" + path);
@@ -6113,15 +6126,19 @@ private:
                     addr = std::stoul(tok.substr(1), nullptr, 16);
                     continue;
                 }
-                uint64_t v = 0;
-                for (const char ch : tok) {
+                MemWord v;
+                int digit = 0;  // from the right
+                for (size_t i = tok.size(); i-- > 0;) {
+                    const char ch = tok[i];
                     if (ch == '_') continue;
                     const int x = std::isdigit(static_cast<unsigned char>(ch))
                                       ? ch - '0'
                                       : std::tolower(ch) - 'a' + 10;
-                    v = (v << 4) | static_cast<uint64_t>(x & 15);
+                    if (v.size() <= static_cast<size_t>(digit) / 16) v.push_back(0);
+                    v[digit / 16] |= static_cast<uint64_t>(x & 15) << (4 * (digit % 16));
+                    ++digit;
                 }
-                if (words.size() <= addr) words.resize(addr + 1, 0);
+                if (words.size() <= addr) words.resize(addr + 1);
                 words[addr++] = v;
             }
         }
@@ -6142,7 +6159,7 @@ private:
     struct MemPins final {
         std::map<std::string, std::vector<std::string>> ins, outs;
         std::vector<std::string> weBytes;  // per data byte: its write enable (byte-lane memories)
-        std::vector<uint64_t> image;  // initial contents, when not the cell's INIT_FILE
+        std::vector<MemWord> image;  // initial contents, when not the cell's INIT_FILE
         bool hasImage = false;
     };
     MemPins memPins(const Design::Cell& c, const std::vector<int>& inPo) {
@@ -6285,7 +6302,7 @@ private:
                         kv.second.push_back(b < static_cast<int>(rd.size()) ? rd[b] : newNet());
                 }
                 if (anyImage) {
-                    std::vector<uint64_t> words;
+                    std::vector<MemWord> words;
                     for (const auto& prm : c.params) {
                         if (prm.first != "INIT_FILE" || prm.second.size() <= 2) continue;
                         const std::string f = prm.second.substr(1, prm.second.size() - 2);
@@ -6293,9 +6310,12 @@ private:
                             v3error("Synthesis: memory " + c.name + ": INIT_FILE " + f
                                     + " not readable; contents left 0");
                     }
-                    if (pins.image.size() < words.size()) pins.image.resize(words.size(), 0);
-                    for (size_t i = 0; i < words.size(); ++i)
-                        pins.image[i] |= (words[i] & ((w >= 64 ? 0ULL : (1ULL << w)) - 1)) << lo;
+                    if (pins.image.size() < words.size()) pins.image.resize(words.size());
+                    for (size_t i = 0; i < words.size(); ++i) {
+                        for (int b = 0; b < w; ++b) {
+                            if (memBit(words, i, b)) memSetBit(pins.image, i, lo + b);
+                        }
+                    }
                     pins.hasImage = true;
                 }
                 lo += w;
@@ -6617,7 +6637,7 @@ private:
         // Initial contents ($readmemh INIT_FILE on the primitive) go into the
         // tiles' INIT_xx strings: lane bit i of word k sits at INIT bit k*tw+i
         // (x1/x9/x36 data layout; parity bits unused, INITP left 0)
-        std::vector<uint64_t> image = pins.image;
+        std::vector<MemWord> image = pins.image;
         std::string initFile;
         for (const auto& p : c.params) {
             if (pins.hasImage || p.first != "INIT_FILE") continue;
@@ -6645,8 +6665,7 @@ private:
                     const int i = pos % tw;
                     if (i >= sw) continue;
                     const size_t w = static_cast<size_t>(d) * wordsPerTile + k;
-                    if (w >= image.size()) continue;
-                    if ((image[w] >> (lo + i)) & 1) {
+                    if (memBit(image, w, lo + i)) {
                         bits[255 - j] = '1';
                         any = true;
                     }
@@ -6795,7 +6814,7 @@ private:
         };
         // Initial contents (an initial block's image, or $readmemh INIT_FILE on the primitive):
         // bit b of word k is INIT bit k % 64 of bit b's cell for block k / 64
-        std::vector<uint64_t> image = pins.image;
+        std::vector<MemWord> image = pins.image;
         for (const auto& p : c.params) {
             if (pins.hasImage || p.first != "INIT_FILE") continue;
             std::string f = p.second;
@@ -6809,7 +6828,7 @@ private:
             std::string bits(64, '0');  // MSB first
             for (int i = 0; i < 64; ++i) {
                 const size_t k = static_cast<size_t>(d) * 64 + i;
-                if (b < 64 && k < image.size() && ((image[k] >> b) & 1)) bits[63 - i] = '1';
+                if (memBit(image, k, b)) bits[63 - i] = '1';
             }
             return "\"" + bits + "\"";
         };
