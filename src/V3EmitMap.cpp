@@ -3833,22 +3833,52 @@ private:
                 continue;  // constant / input: passed through by emitJson
             parts[partOf(v)].pos.emplace_back(r, "po" + std::to_string(i));
         }
+        // Constants across partitions.  abc finds some outputs of a partition constant that
+        // the structural hashing did not; the partitions that read one are mapped with it as
+        // the constant, not as a free input.  So: partitions in order of depth, the deepest
+        // first and the top last (most such constants go from an instance to its parent), and
+        // one already mapped that reads a constant found later is mapped again.
         int k = 0;
+        std::vector<int> ids;
+        std::map<int, std::string> tagOf;
         for (auto& kv : parts) {
-            Part& P = kv.second;
-            if (P.ands.empty()) continue;
-            const std::string tag = "p" + std::to_string(k++);
+            if (kv.second.ands.empty()) continue;
+            tagOf[kv.first] = "p" + std::to_string(k++);
+            ids.push_back(kv.first);
+        }
+        std::unordered_map<int, int> known;  // a partition output found constant: its value
+        std::unordered_map<int, std::vector<int>> readersOf;  // partitions reading a node
+        for (const int id : ids) {
+            for (const int v : parts[id].ins)
+                if (!m_aig.isPlaceholder(v)) readersOf[v].push_back(id);
+        }
+        struct Mapped final {
+            std::map<std::string, Lut> luts;
+            std::vector<std::string> order;
+        };
+        std::map<int, Mapped> mapped;
+        std::set<int> stale;  // mapped before a constant they read was known
+        const auto mapOne = [&](const int id) {
+            Part& P = parts[id];
+            const std::string tag = tagOf[id];
+            const bool again = mapped.count(id);
+            std::vector<int> ins;
+            for (const int v : P.ins)
+                if (!known.count(v)) ins.push_back(v);
+            const std::pair<const int, Part&> kv{id, P};
             const std::string aig = base + "." + tag + ".aig";
             const std::string blif = base + "." + tag + ".blif";
             std::unordered_map<int, int> avar;
-            for (size_t i = 0; i < P.ins.size(); ++i) avar[P.ins[i]] = i + 1;
-            const int I = P.ins.size();
+            for (size_t i = 0; i < ins.size(); ++i) avar[ins[i]] = i + 1;
+            const int I = ins.size();
             for (size_t j = 0; j < P.ands.size(); ++j) avar[P.ands[j]] = I + 1 + j;
             auto alit = [&](int lit) {
                 const int r = m_aig.resolve(lit);
                 const int v = r >> 1;
                 if (!v) return r & 1;
-                return 2 * avar.at(v) + (r & 1);
+                const auto ait = avar.find(v);
+                if (ait != avar.end()) return 2 * ait->second + (r & 1);
+                return known.at(v) ^ (r & 1);  // an input another partition's mapping found constant
             };
             std::vector<std::pair<int, std::string>> outs;
             for (const int v : P.outs) outs.emplace_back(2 * v, "v" + std::to_string(v));
@@ -3873,8 +3903,8 @@ private:
                     leb(lhs - r0);
                     leb(r0 - r1);
                 }
-                for (size_t i = 0; i < P.ins.size(); ++i)
-                    os << "i" << i << " " << inName(P.ins[i]) << "\n";
+                for (size_t i = 0; i < ins.size(); ++i)
+                    os << "i" << i << " " << inName(ins[i]) << "\n";
                 for (size_t i = 0; i < outs.size(); ++i)
                     os << "o" << i << " " << outs[i].second << "\n";
                 os << "c\nverilator --map-only-output " << tag << "\n";
@@ -3886,9 +3916,9 @@ private:
             std::vector<double> ci, co;
             if (times) {
                 const double nan = std::numeric_limits<double>::quiet_NaN();
-                ci.assign(P.ins.size(), nan);
-                for (size_t i = 0; i < P.ins.size(); ++i) {
-                    const int v = P.ins[i];
+                ci.assign(ins.size(), nan);
+                for (size_t i = 0; i < ins.size(); ++i) {
+                    const int v = ins[i];
                     if (m_aig.isPlaceholder(v)) {
                         const auto it = m_piOf.find(v);
                         if (it != m_piOf.end()
@@ -3925,21 +3955,68 @@ private:
                     = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 std::cerr << "%Info: partition: " << tag << " " << sc.second << " "
                           << (sc.first.empty() ? std::string("<top>") : sc.first)
-                          << " ands=" << P.ands.size() << " ins=" << P.ins.size()
+                          << " ands=" << P.ands.size() << " ins=" << ins.size()
                           << " outs=" << outs.size() << " luts=" << po.size()
+                          << (ins.size() < P.ins.size()
+                                  ? " const-ins=" + std::to_string(P.ins.size() - ins.size())
+                                  : std::string())
+                          << (again ? " (again)" : "")
                           << " abc=" << std::fixed << std::setprecision(1) << secs << "s"
                           << std::endl;
             }
             std::unordered_set<std::string> boundary;
-            for (const int v : P.ins) boundary.insert(inName(v));
+            for (const int v : ins) boundary.insert(inName(v));
             for (const auto& o : outs) boundary.insert(o.second);
             auto rn = [&](const std::string& n) { return boundary.count(n) ? n : tag + "_" + n; };
+            Mapped& M = mapped[id];
+            M.luts.clear();
+            M.order.clear();
             for (const std::string& o : po) {
                 Lut l = pl[o];
                 l.out = rn(o);
                 for (std::string& in : l.ins) in = rn(in);
-                luts[l.out] = l;
-                order.push_back(l.out);
+                M.luts[l.out] = l;
+                M.order.push_back(l.out);
+            }
+            // outputs that came out constant
+            for (const int v : P.outs) {
+                if (known.count(v)) continue;
+                std::string n = "v" + std::to_string(v);
+                for (int hop = 0; hop < 4096; ++hop) {
+                    const auto it = pl.find(n);
+                    if (it == pl.end()) break;
+                    if (isBufLutImpl(it->second)) {
+                        n = it->second.ins[0];
+                        continue;
+                    }
+                    if (it->second.ins.empty()) {
+                        known[v] = lutInit(it->second) == "1";
+                        for (const int q : readersOf[v])
+                            if (mapped.count(q)) stale.insert(q);
+                    }
+                    break;
+                }
+            }
+        };
+        std::vector<int> seq = ids;
+        std::stable_sort(seq.begin(), seq.end(), [&](int a, int b) {
+            return m_scopes[a].first.size() > m_scopes[b].first.size();
+        });
+        for (const int id : seq) mapOne(id);
+        for (int round = 0; !stale.empty() && round < 4; ++round) {
+            std::set<int> now;
+            now.swap(stale);
+            for (const int id : seq)
+                if (now.count(id)) mapOne(id);
+        }
+        if (!known.empty())
+            std::cerr << "%Info: partition: " << known.size()
+                      << " partition outputs constant, given as constants to their readers\n";
+        for (const int id : ids) {
+            Mapped& M = mapped[id];
+            for (const std::string& o : M.order) {
+                luts[o] = M.luts[o];
+                order.push_back(o);
             }
         }
         UINFO(1, "map: " << k << " partitions mapped, " << order.size() << " LUT nodes");
@@ -4410,6 +4487,90 @@ private:
     std::unordered_set<int> m_flippedDpo;  // PO index of a D bit whose register is stored inverted
     std::unordered_set<int> m_flippedVar;  // its Q var: the net holds the signal's complement
     int m_flipGain = 0;
+    // Constants across the mapped network.  abc folds constants inside a partition, but a
+    // partition's output that it found constant is an ordinary input to the partition that
+    // reads it, and the joined network had LUTs with inputs tied to 0 or 1 (and, the same way,
+    // one net on two inputs): a sixth of z86_pc's LUTs, each taking a pin and often a whole
+    // LUT6 site for a function of fewer inputs.  Here each such LUT becomes the function of
+    // its remaining distinct inputs, without those it then no longer depends on; one left
+    // with none is a constant itself, and its readers are folded in turn.  Returns the number
+    // of LUTs rewritten.
+    static int foldConstants(std::map<std::string, Lut>& luts,
+                             const std::vector<std::string>& order) {
+        const auto root = [&](std::string n) {
+            for (int hop = 0; hop < 4096; ++hop) {
+                const auto it = luts.find(n);
+                if (it == luts.end() || !isBufLutImpl(it->second)) break;
+                n = it->second.ins[0];
+            }
+            return n;
+        };
+        int rewritten = 0;
+        for (bool again = true; again;) {
+            again = false;
+            for (const std::string& o : order) {
+                const auto lit = luts.find(o);
+                if (lit == luts.end()) continue;
+                Lut& l = lit->second;
+                const int k = l.ins.size();
+                if (k == 0 || k > 8) continue;
+                std::vector<int> cval(k, -1);  // the input's value, when it is a constant
+                std::vector<int> same(k, -1);  // the earlier input with the same net
+                std::vector<std::string> net(k);
+                bool touched = false;
+                for (int i = 0; i < k; ++i) {
+                    net[i] = root(l.ins[i]);
+                    const auto sit = luts.find(net[i]);
+                    if (sit != luts.end() && sit->second.ins.empty()) {
+                        cval[i] = lutInit(sit->second) == "1";
+                        touched = true;
+                        continue;
+                    }
+                    for (int j = 0; j < i && same[i] < 0; ++j) {
+                        if (cval[j] < 0 && same[j] < 0 && net[j] == net[i]) same[i] = j;
+                    }
+                    if (same[i] >= 0) touched = true;
+                }
+                if (!touched) continue;
+                const std::string init = lutInit(l);  // bit idx at position size - 1 - idx
+                std::vector<int> live;
+                for (int i = 0; i < k; ++i)
+                    if (cval[i] < 0 && same[i] < 0) live.push_back(i);
+                const auto value = [&](unsigned a, const std::vector<int>& of) {
+                    std::vector<int> v(k, 0);
+                    for (size_t j = 0; j < of.size(); ++j) v[of[j]] = (a >> j) & 1;
+                    unsigned idx = 0;
+                    for (int i = 0; i < k; ++i) {
+                        const int b = cval[i] >= 0 ? cval[i] : same[i] >= 0 ? v[same[i]] : v[i];
+                        idx |= static_cast<unsigned>(b) << i;
+                    }
+                    return init[init.size() - 1 - idx] == '1';
+                };
+                // of those, the ones the function still depends on
+                std::vector<int> used;
+                for (size_t j = 0; j < live.size(); ++j) {
+                    bool reads = false;
+                    for (unsigned a = 0; a < (1U << live.size()) && !reads; ++a)
+                        reads = !((a >> j) & 1) && value(a, live) != value(a | (1U << j), live);
+                    if (reads) used.push_back(live[j]);
+                }
+                Lut r;
+                r.out = l.out;
+                for (const int i : used) r.ins.push_back(l.ins[i]);
+                for (unsigned a = 0; a < (1U << used.size()); ++a) {
+                    if (!value(a, used)) continue;
+                    std::string cube(used.size(), '0');
+                    for (size_t j = 0; j < used.size(); ++j)
+                        if ((a >> j) & 1) cube[j] = '1';
+                    r.cover.emplace_back(cube, '1');
+                }
+                l = r;
+                ++rewritten;
+                again = true;
+            }
+        }
+        return rewritten;
+    }
     int flipRegisterPolarity(std::map<std::string, Lut>& luts) {
         std::unordered_map<int, int> piOfVar;
         for (size_t i = 0; i < m_piVar.size(); ++i) piOfVar[m_piVar[i]] = i;
@@ -4562,6 +4723,13 @@ private:
 
     void emitJson(const std::string& filename, std::map<std::string, Lut>& luts,
                   std::vector<std::string>& order, bool write) {
+        {
+            const int n = foldConstants(luts, order);
+            if (std::getenv("V3MAP_CHECK_CHAINS")) checkLuts(luts, "after the constants pass");
+            if (n && v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-const: " << n
+                          << " LUTs with a constant or a repeated input rewritten\n";
+        }
         {
             const int n = flipRegisterPolarity(luts);
             if (n && v3Global.opt.structOnlyReport())
