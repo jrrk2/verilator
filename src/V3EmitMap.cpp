@@ -728,6 +728,54 @@ public:
         std::vector<char> inChain(nOld, 0);
         const int scope = m_scope;
         int rebuilt = 0;
+        // V3MAP_CHECK_CHAINS: every rebuilt top is simulated on 64 random patterns before and
+        // after (the values of the gates as first built are kept, so each check is against
+        // the original function)
+        const bool check = std::getenv("V3MAP_CHECK_CHAINS") != nullptr;
+        std::unordered_map<int, uint64_t> simMemo;
+        int simBad = 0;
+        const auto simLit = [&](int lit0) -> uint64_t {
+            std::vector<int> st;
+            const auto known = [&](int l, uint64_t& out) {
+                l = resolve(l);
+                const int v = l >> 1;
+                uint64_t r;
+                if (!v) {
+                    r = 0;
+                } else if (isPlaceholder(v)) {
+                    uint64_t z = static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL;
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                    r = z ^ (z >> 31);
+                } else {
+                    const auto it = simMemo.find(v);
+                    if (it == simMemo.end()) return false;
+                    r = it->second;
+                }
+                out = (l & 1) ? ~r : r;
+                return true;
+            };
+            uint64_t out = 0;
+            if (known(lit0, out)) return out;
+            st.push_back(resolve(lit0) >> 1);
+            while (!st.empty()) {
+                const int v = st.back();
+                uint64_t a = 0, b = 0;
+                const bool ka = known(m_fan[v].first, a), kb = known(m_fan[v].second, b);
+                if (ka && kb) {
+                    simMemo[v] = a & b;
+                    st.pop_back();
+                    continue;
+                }
+                if (!ka) st.push_back(resolve(m_fan[v].first) >> 1);
+                if (!kb) st.push_back(resolve(m_fan[v].second) >> 1);
+            }
+            known(lit0, out);
+            return out;
+        };
+        std::vector<uint64_t> rootWas;
+        if (check)
+            for (const int l : roots) rootWas.push_back(simLit(l));
         for (auto it = order.rbegin(); it != order.rend(); ++it) {  // tops before what they read
             const int top = *it;
             if (inChain[top]) continue;
@@ -762,8 +810,77 @@ public:
             if (isConst(x) || isConst(y) || (x >> 1) == (y >> 1)) continue;
             memo.clear();
             if (1 + std::max(levelOf(x >> 1), levelOf(y >> 1)) >= level[top]) continue;
+            if (check) {
+                const uint64_t was = simLit(2 * top), now = simLit(x) & simLit(y);
+                if (was != now && simBad++ < 20) {
+                    std::cerr << "%Info: map-chains: CHECK FAILED top v" << top << " (scope "
+                              << scopeOf(top) << ") " << gates.size() << " gates, sense "
+                              << sense << ", below " << below << ", sides";
+                    for (const auto& g : gates) std::cerr << " " << g.first << (g.second ? "'" : "");
+                    std::cerr << "\n";
+                }
+            }
             m_fan[top] = {std::min(x, y), std::max(x, y)};
             ++rebuilt;
+        }
+        if (check)
+            std::cerr << "%Info: map-chains: check: " << simBad << " of " << rebuilt
+                      << " rebuilt chains differ from the gates they replace\n";
+        if (check) {
+            // every root again, from the gates as they now are
+            simMemo.clear();
+            std::unordered_map<int, char> st2;  // 1 on the path, 2 done
+            int cyc = 0, rootBad = 0;
+            for (size_t i = 0; i < roots.size(); ++i) {
+                std::vector<int> stk{resolve(roots[i]) >> 1};
+                while (!stk.empty()) {
+                    const int v = stk.back();
+                    if (!v || isPlaceholder(v) || st2[v] == 2) {
+                        stk.pop_back();
+                        continue;
+                    }
+                    const int a = resolve(m_fan[v].first) >> 1, b = resolve(m_fan[v].second) >> 1;
+                    if (!st2[v]) {
+                        st2[v] = 1;
+                        for (const int f : {a, b}) {
+                            if (f && !isPlaceholder(f) && st2[f] == 1) {
+                                if (cyc++ < 10)
+                                    std::cerr << "%Info: map-chains: CYCLE v" << v << " reads v" << f
+                                              << " (old gates below " << nOld << ")\n";
+                            } else {
+                                stk.push_back(f);
+                            }
+                        }
+                        continue;
+                    }
+                    stk.pop_back();
+                    st2[v] = 2;
+                    uint64_t x = 0, y = 0;
+                    for (int k = 0; k < 2; ++k) {
+                        const int l = resolve(k ? m_fan[v].second : m_fan[v].first);
+                        const int f = l >> 1;
+                        uint64_t r;
+                        if (!f) {
+                            r = 0;
+                        } else if (isPlaceholder(f)) {
+                            uint64_t z = static_cast<uint64_t>(f) + 0x9e3779b97f4a7c15ULL;
+                            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                            r = z ^ (z >> 31);
+                        } else {
+                            r = simMemo[f];
+                        }
+                        (k ? y : x) = (l & 1) ? ~r : r;
+                    }
+                    simMemo[v] = x & y;
+                }
+                const uint64_t now = simLit(roots[i]);
+                if (now != rootWas[i] && rootBad++ < 20)
+                    std::cerr << "%Info: map-chains: ROOT " << i << " (lit " << roots[i]
+                              << ") differs after the pass\n";
+            }
+            std::cerr << "%Info: map-chains: check: " << rootBad << " of " << roots.size()
+                      << " roots differ after the pass, " << cyc << " cycles\n";
         }
         setScope(scope);
         return rebuilt;
@@ -1436,7 +1553,10 @@ public:
         }
         buildPOs();
         if (!v3Global.opt.mapOnlyKeepPriorityChains()) {
+            // V3MAP_CHECK_AIG: the whole AIG before and after, for an equivalence checker
+            if (std::getenv("V3MAP_CHECK_AIG")) writeAiger("chk_pre.aig");
             const int chains = m_aig.balanceChains(m_po);
+            if (std::getenv("V3MAP_CHECK_AIG")) writeAiger("chk_post.aig");
             if (chains && v3Global.opt.structOnlyReport())
                 std::cerr << "%Info: map-chains: " << chains
                           << " chains of gates rebuilt as balanced trees\n";
@@ -1512,6 +1632,7 @@ public:
             } else {
                 mapPartitioned(base, luts, lutOrder, timing != nullptr, pass ? &bt : nullptr);
             }
+            if (std::getenv("V3MAP_CHECK_CHAINS")) checkLuts(luts, "as read from abc");
             // written below, once the best pass is known and the registers are retimed
             if (timing && (passes > 1 || v3Global.opt.mapOnlyRetime() > 0)) last = false;
             // abc's netlist as read, before the emission reworks it (register
@@ -3825,6 +3946,110 @@ private:
     }
 
     // ---- BLIF back ----
+    // V3MAP_CHECK_CHAINS: abc's LUTs, joined by name over all partitions, against the AIG they
+    // were mapped from, on 64 random patterns: every po<i> and every boundary node v<var>
+    static uint64_t checkRand(int v) {
+        uint64_t z = static_cast<uint64_t>(v) + 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    uint64_t checkAig(int lit, std::unordered_map<int, uint64_t>& memo) {
+        const auto known = [&](int l, uint64_t& out) {
+            l = m_aig.resolve(l);
+            const int v = l >> 1;
+            uint64_t r;
+            if (!v) {
+                r = 0;
+            } else if (m_aig.isPlaceholder(v)) {
+                r = checkRand(v);
+            } else {
+                const auto it = memo.find(v);
+                if (it == memo.end()) return false;
+                r = it->second;
+            }
+            out = (l & 1) ? ~r : r;
+            return true;
+        };
+        uint64_t out = 0;
+        if (known(lit, out)) return out;
+        std::vector<int> st{m_aig.resolve(lit) >> 1};
+        while (!st.empty()) {
+            const int v = st.back();
+            uint64_t a = 0, b = 0;
+            const bool ka = known(m_aig.fanin(v).first, a), kb = known(m_aig.fanin(v).second, b);
+            if (ka && kb) {
+                memo[v] = a & b;
+                st.pop_back();
+                continue;
+            }
+            if (!ka) st.push_back(m_aig.resolve(m_aig.fanin(v).first) >> 1);
+            if (!kb) st.push_back(m_aig.resolve(m_aig.fanin(v).second) >> 1);
+        }
+        known(lit, out);
+        return out;
+    }
+    void checkLuts(const std::map<std::string, Lut>& luts, const char* what) {
+        std::unordered_map<int, uint64_t> amemo;
+        std::unordered_map<std::string, uint64_t> lmemo;
+        std::unordered_map<std::string, char> state;
+        int undef = 0, loops = 0;
+        const std::function<uint64_t(const std::string&)> ev = [&](const std::string& n) -> uint64_t {
+            const auto mi = lmemo.find(n);
+            if (mi != lmemo.end()) return mi->second;
+            const auto it = luts.find(n);
+            if (it == luts.end()) {
+                uint64_t r = 0;
+                if (n.compare(0, 2, "pi") == 0 && n.size() > 2 && std::isdigit(n[2])) {
+                    r = checkRand(m_piVar.at(std::stoi(n.substr(2))));
+                } else if (undef++ < 5) {
+                    std::cerr << "%Info: map-check: " << n << " has no LUT and is no input\n";
+                }
+                return lmemo[n] = r;
+            }
+            if (state[n] == 1) {
+                if (loops++ < 5) std::cerr << "%Info: map-check: LOOP through " << n << "\n";
+                return 0;
+            }
+            state[n] = 1;
+            const Lut& l = it->second;
+            std::vector<uint64_t> in;
+            for (const std::string& i : l.ins) in.push_back(ev(i));
+            uint64_t r = 0;
+            bool onset = true;
+            for (const auto& c : l.cover) {
+                uint64_t t = ~0ULL;
+                for (size_t k = 0; k < c.first.size() && k < in.size(); ++k) {
+                    if (c.first[k] == '1') t &= in[k];
+                    else if (c.first[k] == '0') t &= ~in[k];
+                }
+                r |= t;
+                onset = c.second == '1';
+            }
+            if (l.cover.empty()) r = 0;
+            else if (!onset) r = ~r;
+            state[n] = 2;
+            return lmemo[n] = r;
+        };
+        int bad = 0, chk = 0;
+        for (const auto& kv : luts) {
+            const std::string& n = kv.first;
+            int lit = -1;
+            if (n.compare(0, 2, "po") == 0 && n.size() > 2 && std::isdigit(n[2])) {
+                const size_t i = std::stoul(n.substr(2));
+                if (i < m_po.size()) lit = m_po[i];
+            } else if (n[0] == 'v' && n.size() > 1 && std::isdigit(n[1])) {
+                lit = 2 * std::stoi(n.substr(1));
+            }
+            if (lit < 0) continue;
+            ++chk;
+            if (ev(n) != checkAig(lit, amemo) && bad++ < 20)
+                std::cerr << "%Info: map-check: " << n << " DIFFERS from its AIG node (" << what
+                          << "), LUT inputs " << kv.second.ins.size() << "\n";
+        }
+        std::cerr << "%Info: map-check: " << bad << " of " << chk << " named LUT outputs differ from the AIG ("
+                  << what << "), " << loops << " loops, " << undef << " undefined names\n";
+    }
     void readBlif(const std::string& path, std::map<std::string, Lut>& luts,
                   std::vector<std::string>& order) {
         std::ifstream in{path};
