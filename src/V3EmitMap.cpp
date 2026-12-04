@@ -814,9 +814,10 @@ public:
                 const uint64_t was = simLit(2 * top), now = simLit(x) & simLit(y);
                 if (was != now && simBad++ < 20) {
                     std::cerr << "%Info: map-chains: CHECK FAILED top v" << top << " (scope "
-                              << scopeOf(top) << ") " << gates.size() << " gates, sense "
-                              << sense << ", below " << below << ", sides";
-                    for (const auto& g : gates) std::cerr << " " << g.first << (g.second ? "'" : "");
+                              << scopeOf(top) << ") " << gates.size() << " gates, sense " << sense
+                              << ", below " << below << ", sides";
+                    for (const auto& g : gates)
+                        std::cerr << " " << g.first << (g.second ? "'" : "");
                     std::cerr << "\n";
                 }
             }
@@ -845,8 +846,8 @@ public:
                         for (const int f : {a, b}) {
                             if (f && !isPlaceholder(f) && st2[f] == 1) {
                                 if (cyc++ < 10)
-                                    std::cerr << "%Info: map-chains: CYCLE v" << v << " reads v" << f
-                                              << " (old gates below " << nOld << ")\n";
+                                    std::cerr << "%Info: map-chains: CYCLE v" << v << " reads v"
+                                              << f << " (old gates below " << nOld << ")\n";
                             } else {
                                 stk.push_back(f);
                             }
@@ -3878,7 +3879,8 @@ private:
                 if (!v) return r & 1;
                 const auto ait = avar.find(v);
                 if (ait != avar.end()) return 2 * ait->second + (r & 1);
-                return known.at(v) ^ (r & 1);  // an input another partition's mapping found constant
+                return known.at(v)
+                       ^ (r & 1);  // an input another partition's mapping found constant
             };
             std::vector<std::pair<int, std::string>> outs;
             for (const int v : P.outs) outs.emplace_back(2 * v, "v" + std::to_string(v));
@@ -3960,9 +3962,8 @@ private:
                           << (ins.size() < P.ins.size()
                                   ? " const-ins=" + std::to_string(P.ins.size() - ins.size())
                                   : std::string())
-                          << (again ? " (again)" : "")
-                          << " abc=" << std::fixed << std::setprecision(1) << secs << "s"
-                          << std::endl;
+                          << (again ? " (again)" : "") << " abc=" << std::fixed
+                          << std::setprecision(1) << secs << "s" << std::endl;
             }
             std::unordered_set<std::string> boundary;
             for (const int v : ins) boundary.insert(inName(v));
@@ -4071,7 +4072,8 @@ private:
         std::unordered_map<std::string, uint64_t> lmemo;
         std::unordered_map<std::string, char> state;
         int undef = 0, loops = 0;
-        const std::function<uint64_t(const std::string&)> ev = [&](const std::string& n) -> uint64_t {
+        const std::function<uint64_t(const std::string&)> ev
+            = [&](const std::string& n) -> uint64_t {
             const auto mi = lmemo.find(n);
             if (mi != lmemo.end()) return mi->second;
             const auto it = luts.find(n);
@@ -4097,14 +4099,18 @@ private:
             for (const auto& c : l.cover) {
                 uint64_t t = ~0ULL;
                 for (size_t k = 0; k < c.first.size() && k < in.size(); ++k) {
-                    if (c.first[k] == '1') t &= in[k];
-                    else if (c.first[k] == '0') t &= ~in[k];
+                    if (c.first[k] == '1')
+                        t &= in[k];
+                    else if (c.first[k] == '0')
+                        t &= ~in[k];
                 }
                 r |= t;
                 onset = c.second == '1';
             }
-            if (l.cover.empty()) r = 0;
-            else if (!onset) r = ~r;
+            if (l.cover.empty())
+                r = 0;
+            else if (!onset)
+                r = ~r;
             state[n] = 2;
             return lmemo[n] = r;
         };
@@ -4124,8 +4130,9 @@ private:
                 std::cerr << "%Info: map-check: " << n << " DIFFERS from its AIG node (" << what
                           << "), LUT inputs " << kv.second.ins.size() << "\n";
         }
-        std::cerr << "%Info: map-check: " << bad << " of " << chk << " named LUT outputs differ from the AIG ("
-                  << what << "), " << loops << " loops, " << undef << " undefined names\n";
+        std::cerr << "%Info: map-check: " << bad << " of " << chk
+                  << " named LUT outputs differ from the AIG (" << what << "), " << loops
+                  << " loops, " << undef << " undefined names\n";
     }
     void readBlif(const std::string& path, std::map<std::string, Lut>& luts,
                   std::vector<std::string>& order) {
