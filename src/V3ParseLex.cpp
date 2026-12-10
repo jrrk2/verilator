@@ -31,9 +31,9 @@
 #undef yyFlexLexer
 
 #if YY_FLEX_MINOR_VERSION > 6 || (YY_FLEX_MINOR_VERSION == 6 && YY_FLEX_SUBMINOR_VERSION >= 5)
-// Flex 2.6.5 and later declare yyread in FlexLexer.h; whether they define it depends on the release
-// (2.6.5 and 2.7.12 only when YY_INPUT is not overridden, 2.7.17 always), so flexfix takes out any
-// definition flex wrote and this is the only one.
+// Flex 2.6.5 and later declare yyread in FlexLexer.h; whether they define it depends on the
+// release (2.6.5 and 2.7.12 only when YY_INPUT is not overridden, 2.7.17 always), so flexfix takes
+// out any definition flex wrote and this is the only one.
 int V3LexerBase::yyread(char*, size_t) { return 0; }
 #endif
 
