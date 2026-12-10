@@ -15,12 +15,18 @@
 import re
 import sys
 
-defines_yyread = False
+in_yyread = False
 for line in sys.stdin:
-    # Whether flex defined yyread itself: 2.6.5 and some 2.7 releases (2.7.12) only declare it when YY_INPUT is
-    # overridden, others (2.7.17) define it either way; V3ParseLex.cpp supplies it only when flex did not
+    # Flex's own yyread, where it writes one (2.7.17 always; 2.7.12 inside a condition that is false here, as
+    # verilog.l overrides YY_INPUT): out, so that V3ParseLex.cpp's definition is the only one with every flex
     if re.match(r'^\s*int\s+yyFlexLexer::yyread\s*\(', line) and not line.rstrip().endswith(';'):
-        defines_yyread = True
+        in_yyread = True
+        print('#if 0 // flexfix: V3ParseLex.cpp defines yyread')
+    if in_yyread and line.rstrip() == '}':
+        in_yyread = False
+        print(line, end='')
+        print('#endif // flexfix')
+        continue
     # Fix flex 2.6.1 warning
     line = re.sub(r'for \( i = 0; i < _yybytes_len; \+\+i \)',
                   r'for ( i = 0; (yy_size_t)(i) < (yy_size_t)(_yybytes_len); ++i )', line)
@@ -53,5 +59,3 @@ for line in sys.stdin:
     # Fix 'register' storage class specifier is deprecated and incompatible with C++17
     line = re.sub(r'register ', '', line)
     print(line, end='')
-if defines_yyread:
-    print('#define VL_FLEX_DEFINES_YYREAD 1')
