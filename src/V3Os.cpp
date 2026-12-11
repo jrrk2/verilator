@@ -40,6 +40,9 @@ VL_DEFINE_DEBUG_FUNCTIONS;
 #include <cerrno>
 #include <climits>  // PATH_MAX (especially on FreeBSD)
 #include <cstdarg>
+#ifdef _WIN32
+#include <filesystem>  // filenameIsRel, also with MinGW
+#endif
 #ifdef _MSC_VER
 #include <filesystem>  // C++17
 #define PATH_MAX MAX_PATH
@@ -315,8 +318,10 @@ string V3Os::filenameRelativePath(const string& filename, const string& base) VL
 }
 
 bool V3Os::filenameIsRel(const string& filename) VL_PURE {
-#if defined(_MSC_VER)
-    return std::filesystem::path(filename).is_relative();
+#if defined(_MSC_VER) || defined(_WIN32)
+    // Windows, with MinGW too: C:/x and C:\x are absolute (and /x and \\server\x)
+    return std::filesystem::path(filename).is_relative() && filename.compare(0, 1, "/") != 0
+           && filename.compare(0, 1, "\\") != 0;
 #else
     return (filename.length() > 0 && filename[0] != '/');
 #endif
