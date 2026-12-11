@@ -262,7 +262,8 @@ AC_RUN_IFELSE(
     AC_MSG_RESULT(no);AC_MSG_ERROR([a working C++ compiler is required]),
     AC_MSG_RESULT(yes))
 
-AC_CHECK_PROG(AR,ar,ar)
+# the target's archiver (x86_64-w64-mingw32-ar when cross-compiling)
+AC_CHECK_TOOL(AR,ar)
 if test "x$AR" = "x" ; then
    AC_MSG_ERROR([Cannot find "ar" in your PATH, please install it])
 fi
@@ -298,8 +299,8 @@ import sys
 print(pathlib.Path(shutil.which(sys.argv@<:@1@:>@) or sys.argv@<:@1@:>@).resolve().parent.parent / "include")
 ' "$LEX")
 if test -f "$flex_include/FlexLexer.h"; then
-   if test -n "$MSYSTEM"; then
-      # Search MSYS Flex headers after the active toolchain's system headers.
+   if test -n "$MSYSTEM" || test "$cross_compiling" = yes; then
+      # Search MSYS Flex headers (or, cross-compiling, the build machine's) after the active toolchain's system headers.
       CPPFLAGS="$CPPFLAGS -idirafter $flex_include"
    else
       CPPFLAGS="$CPPFLAGS -I$flex_include"
@@ -821,7 +822,8 @@ AC_SUBST(CFG_LIBS)
 AC_DEFUN([_MY_CXX_CHECK_CXX_VER],
    [# _MY_CXX_CHECK_CXX_VER(flag) -- Check if compiler runs C++14
     # Set $_my_result
-    AC_RUN_IFELSE(
+    # a compile check (the test is an #error), so it also answers when cross-compiling
+    AC_COMPILE_IFELSE(
      [AC_LANG_PROGRAM([#include <thread>
 #if (__cplusplus < 201402L)
 # error "Too old"
@@ -829,7 +831,6 @@ AC_DEFUN([_MY_CXX_CHECK_CXX_VER],
     ], [[
      ]])],
      [_my_result=yes],
-     [_my_result=no],
      [_my_result=no])
    ])
 

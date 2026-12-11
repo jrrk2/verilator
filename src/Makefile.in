@@ -59,11 +59,13 @@ obj_shared:
 # optimised and the debug binary: in C++ inside namespace abc, no readline
 ABC_DIR ?= $(srcdir)/../third_party/abc
 LIBABC := $(ABC_DIR)/libabc.a
-# ABC tests WIN32, which MSVC defines and MinGW does not (it has _WIN32); no DLL export decorations
+# ABC tests WIN32, which MSVC defines and MinGW does not (it has _WIN32); no DLL export decorations.
+# Keyed on the target (.exe), so a cross build from Linux gets them too, with the target's ar.
+AR = @AR@
 ABC_ARCHFLAGS := -DABC_USE_STDINT_H
-ifeq ($(OS),Windows_NT)
+ifeq ($(EXEEXT),.exe)
 ABC_ARCHFLAGS += -DWIN32 -DWIN32_NO_DLL
-ABC_AR := AR="$(SHELL) $(abspath $(srcdir))/mingw-ar.sh"
+ABC_AR := AR="$(SHELL) $(abspath $(srcdir))/mingw-ar.sh $(AR)"
 endif
 $(LIBABC):
 	@test -f $(ABC_DIR)/Makefile || { echo "%Error: $(ABC_DIR) is empty: git submodule update --init third_party/abc"; exit 1; }

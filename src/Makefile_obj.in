@@ -105,11 +105,12 @@ LIBS = $(CFG_LIBS) -lm
 ABC_DIR ?= $(srcdir)/../third_party/abc
 # -isystem: the libraries' headers are not held to Verilator's warning settings
 CPPFLAGS += -isystem $(ABC_DIR)/src -DABC_NAMESPACE=abc -DABC_USE_STDINT_H
-ifeq ($(OS),Windows_NT)
+ifeq ($(EXEEXT),.exe)  # the target, so a cross build from Linux too
 CPPFLAGS += -DWIN32 -DWIN32_NO_DLL  # as libabc was built (../Makefile)
 LIBS_ABC_WIN := -lshlwapi  # PathMatchSpecA, for ABC's liberty reader
 endif
-LIBS += $(ABC_DIR)/libabc.a -lpthread -ldl $(LIBS_ABC_WIN)
+# -ldl where the target has it as a library of its own (configure's check; MinGW-w64 has none)
+LIBS += $(ABC_DIR)/libabc.a -lpthread @CFG_LDLIBS_DYNAMIC@ $(LIBS_ABC_WIN)
 
 # Tatum (third_party/tatum: VTR's timing analyser, MIT) and libsdcparse
 # (third_party/sdcparse: VTR's flex/bison SDC reader, MIT) for the mapper's
