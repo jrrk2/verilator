@@ -31,8 +31,8 @@
 #include "sdcparse.hpp"
 
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -245,8 +245,9 @@ public:
 
 }  // namespace
 
-// An anonymous file for the filtered constraints. On Windows tmpfile() makes its file in the root of the current drive,
-// which an ordinary user may not write to; there the file goes in the TMP directory and is deleted when closed (D).
+// An anonymous file for the filtered constraints. On Windows tmpfile() makes its file in the root
+// of the current drive, which an ordinary user may not write to; there the file goes in the TMP
+// directory and is deleted when closed (D).
 static FILE* openTempFile() {
 #ifdef _WIN32
     char* const name = _tempnam(nullptr, "vsdc");
