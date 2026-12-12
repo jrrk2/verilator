@@ -32,6 +32,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -244,6 +245,20 @@ public:
 
 }  // namespace
 
+// An anonymous file for the filtered constraints. On Windows tmpfile() makes its file in the root of the current drive,
+// which an ordinary user may not write to; there the file goes in the TMP directory and is deleted when closed (D).
+static FILE* openTempFile() {
+#ifdef _WIN32
+    char* const name = _tempnam(nullptr, "vsdc");
+    if (!name) return nullptr;
+    FILE* const fp = std::fopen(name, "w+bD");
+    std::free(name);
+    return fp;
+#else
+    return std::tmpfile();
+#endif
+}
+
 bool V3MapSdcRead(const std::string& filename, V3MapSdcConstraints& out, std::string& error) {
     out.filename = filename;
     std::ifstream in{filename};
@@ -258,7 +273,7 @@ bool V3MapSdcRead(const std::string& filename, V3MapSdcConstraints& out, std::st
         for (const std::string& w : skipped) s += (s.empty() ? "" : ", ") + w;
         out.warnings.push_back(filename + ": skipped non-timing commands: " + s);
     }
-    FILE* const fp = std::tmpfile();
+    FILE* const fp = openTempFile();
     if (!fp) {
         error = "cannot create a temporary file for the constraints";
         return false;
